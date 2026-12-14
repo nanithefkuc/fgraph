@@ -12,7 +12,7 @@ categories = ["algorithms", "mathematics", "no-std"]
 include = [
     "/src/**",
     "/tests/**",
-    "/benches/**",
+    "/benches/*.rs",
     "/README.md",
     "/LICENSE",
     "/CHANGELOG.md",

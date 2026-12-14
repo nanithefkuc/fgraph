@@ -90,3 +90,7 @@ validate CHECK="all":
 # Run criterion benchmarks (run under the target host benchmark lock and core pin).
 bench *ARGS:
     cargo bench {{ARGS}}
+
+# Run the standalone permissive competitor comparison suite (run under lock + core pin).
+bench-compare *ARGS:
+    cargo bench --manifest-path benches/compare/Cargo.toml {{ARGS}}
