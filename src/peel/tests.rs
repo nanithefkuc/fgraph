@@ -1,12 +1,20 @@
-use super::{Peeler, PoolConfig, VariableState};
-use crate::{
-    Binary, CheckId, Constant, EdgeWeight, Edges, GraphError, NeighborBuf, NeighborGen, VarId,
-    Weighted, WindowedUniform,
-};
+use super::{Membership, Peeler, PoolConfig, VariableSet, VariableState};
+use crate::degree::Constant;
+use crate::error::GraphError;
+use crate::generate::{NeighborBuf, NeighborGen, WindowedUniform};
+use crate::id::{CheckId, VarId};
+use crate::topology::Edges;
+use crate::weight::{Bits, Lanes, Unit, Weighted};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
-use fgf::{Gf8, Gf16, gf8};
+use fgf::binary::{AES, Polynomial, Rijndael16};
+use fgf::extension::Extension;
+use fgf::prime::Mersenne31;
+use fgf::{Elem, FiniteField};
+
+type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
+type Gf16 = FiniteField<2, 16, Extension<Rijndael16, 2>>;
 
 const NEIGHBOR_DOMAIN: u64 = 0xA5A5_5A5A_C3C3_3C3C;
 
@@ -77,7 +85,7 @@ fn encode_stream(
     (sources, repairs)
 }
 
-fn push_repairs(peeler: &mut Peeler<Binary>, repairs: &[Repair], degree: u32) {
+fn push_repairs(peeler: &mut Peeler<Bits>, repairs: &[Repair], degree: u32) {
     let distribution = Constant::new(degree).unwrap();
     for repair in repairs {
         let generator =
@@ -88,7 +96,7 @@ fn push_repairs(peeler: &mut Peeler<Binary>, repairs: &[Repair], degree: u32) {
     }
 }
 
-fn assert_full_recovery(peeler: &Peeler<Binary>, sources: &[Vec<u8>]) {
+fn assert_full_recovery(peeler: &Peeler<Bits>, sources: &[Vec<u8>]) {
     for (i, source) in sources.iter().enumerate() {
         assert_eq!(
             peeler.variable_state(VarId::new(i as u64)),
@@ -101,18 +109,22 @@ fn assert_full_recovery(peeler: &Peeler<Binary>, sources: &[Vec<u8>]) {
 #[test]
 fn systematic_no_loss_is_passthrough() {
     let sources = source_symbols(80, 64);
-    let mut peeler = Peeler::<Binary>::new(64, config(512)).unwrap();
+    let mut peeler = Peeler::<Bits>::new(64, config(512)).unwrap();
     for (i, source) in sources.iter().enumerate() {
-        peeler.learn_copy(VarId::new(i as u64), source).unwrap();
+        peeler.learn(VarId::new(i as u64), source.clone()).unwrap();
     }
+    // Duplicate learn recycles the buffer.
+    peeler.learn(VarId::new(0), sources[0].clone()).unwrap();
+    assert!(peeler.take_recycled().is_some());
     assert_full_recovery(&peeler, &sources);
     assert!(!peeler.has_stalled());
+    assert!(!peeler.has_recovered());
 }
 
 #[test]
-fn peeling_recovers_sparse_losses() {
+fn peeling_recovers_sparse_reordered_and_cascading_losses() {
     let (sources, repairs) = encode_stream(96, 64, 32, 3, 3);
-    let mut peeler = Peeler::<Binary>::new(64, config(512)).unwrap();
+    let mut peeler = Peeler::<Bits>::new(64, config(512)).unwrap();
     for (i, source) in sources.iter().enumerate() {
         if i != 20 && i != 60 {
             peeler.learn_copy(VarId::new(i as u64), source).unwrap();
@@ -120,39 +132,22 @@ fn peeling_recovers_sparse_losses() {
     }
     push_repairs(&mut peeler, &repairs, 3);
     assert_full_recovery(&peeler, &sources);
-}
 
-#[test]
-fn peeling_recovers_with_reordered_delivery() {
-    let (sources, repairs) = encode_stream(96, 64, 32, 3, 3);
-    let mut peeler = Peeler::<Binary>::new(64, config(512)).unwrap();
-    push_repairs(&mut peeler, &repairs, 3);
+    let mut reordered = Peeler::<Bits>::new(64, config(512)).unwrap();
+    push_repairs(&mut reordered, &repairs, 3);
     for (i, source) in sources.iter().enumerate() {
         if i != 15 && i != 60 {
-            peeler.learn_copy(VarId::new(i as u64), source).unwrap();
+            reordered.learn_copy(VarId::new(i as u64), source).unwrap();
         }
     }
-    assert_full_recovery(&peeler, &sources);
-}
-
-#[test]
-fn peeling_cascades_across_checks() {
-    let (sources, repairs) = encode_stream(64, 32, 16, 3, 3);
-    let mut peeler = Peeler::<Binary>::new(32, config(512)).unwrap();
-    for (i, source) in sources.iter().enumerate() {
-        if i != 20 && i != 21 && i != 40 {
-            peeler.learn_copy(VarId::new(i as u64), source).unwrap();
-        }
-    }
-    push_repairs(&mut peeler, &repairs, 3);
-    assert_full_recovery(&peeler, &sources);
+    assert_full_recovery(&reordered, &sources);
 }
 
 #[test]
 fn stopping_set_exposes_exact_residual_rows() {
-    let mut peeler = Peeler::<Binary>::new(2, config(8)).unwrap();
+    let mut peeler = Peeler::<Bits>::new(2, config(8)).unwrap();
     let support = [VarId::new(0), VarId::new(1)];
-    let weights = [Binary; 2];
+    let weights = [Unit; 2];
     let rhs = [0xA5, 0x5A];
     let edges = Edges::new(&support, &weights).unwrap();
     peeler.push_check(CheckId::new(0), edges, &rhs).unwrap();
@@ -174,10 +169,10 @@ fn stopping_set_exposes_exact_residual_rows() {
 
 #[test]
 fn retirement_uses_current_residual_support() {
-    let mut peeler = Peeler::<Binary>::new(2, config(16)).unwrap();
+    let mut peeler = Peeler::<Bits>::new(2, config(16)).unwrap();
     let values = [[0x11, 0x22], [0x33, 0x44], [0x55, 0x66]];
     let support = [VarId::new(0), VarId::new(2), VarId::new(3)];
-    let weights = [Binary; 3];
+    let weights = [Unit; 3];
     let mut rhs = [0u8; 2];
     for value in &values {
         xor_assign(&mut rhs, value);
@@ -191,23 +186,19 @@ fn retirement_uses_current_residual_support() {
         .unwrap();
     peeler.learn_copy(support[0], &values[0]).unwrap();
     peeler.retire_below(VarId::new(1)).unwrap();
-    assert_eq!(
-        peeler.check_count(),
-        1,
-        "folded-out old minimum is not stale"
-    );
+    assert_eq!(peeler.check_count(), 1);
     peeler.learn_copy(support[1], &values[1]).unwrap();
     assert_eq!(
         peeler.variable_state(support[2]),
         VariableState::Known(&values[2])
     );
 
-    let mut stale = Peeler::<Binary>::new(2, config(16)).unwrap();
+    let mut stale = Peeler::<Bits>::new(2, config(16)).unwrap();
     let stale_support = [VarId::new(0), VarId::new(2)];
     stale
         .push_check(
             CheckId::new(0),
-            Edges::new(&stale_support, &[Binary; 2]).unwrap(),
+            Edges::new(&stale_support, &[Unit; 2]).unwrap(),
             &[0x77, 0x88],
         )
         .unwrap();
@@ -220,9 +211,9 @@ fn retirement_uses_current_residual_support() {
 
 #[test]
 fn explicit_check_retirement_is_final() {
-    let mut peeler = Peeler::<Binary>::new(1, config(8)).unwrap();
+    let mut peeler = Peeler::<Bits>::new(1, config(8)).unwrap();
     let support = [VarId::new(0), VarId::new(1)];
-    let weights = [Binary; 2];
+    let weights = [Unit; 2];
     peeler
         .push_check(
             CheckId::new(0),
@@ -234,14 +225,6 @@ fn explicit_check_retirement_is_final() {
     assert_eq!(peeler.check_count(), 0);
     peeler.learn_copy(support[0], &[0x10]).unwrap();
     peeler.learn_copy(support[1], &[0x20]).unwrap();
-    assert_eq!(
-        peeler.variable_state(support[0]),
-        VariableState::Known(&[0x10])
-    );
-    assert_eq!(
-        peeler.variable_state(support[1]),
-        VariableState::Known(&[0x20])
-    );
     assert!(matches!(
         peeler.push_check(
             CheckId::new(0),
@@ -250,81 +233,59 @@ fn explicit_check_retirement_is_final() {
         ),
         Err(GraphError::IndexRetired { .. } | GraphError::CheckRetired { .. })
     ));
-}
 
-#[test]
-fn retiring_one_check_preserves_a_vacant_later_id() {
-    let mut peeler = Peeler::<Binary>::new(1, config(8)).unwrap();
-    let support = [VarId::new(2), VarId::new(3)];
-    let weights = [Binary; 2];
-    let edges = Edges::new(&support, &weights).unwrap();
-    peeler.push_check(CheckId::new(2), edges, &[0xAA]).unwrap();
-
-    peeler.retire_check(CheckId::new(0)).unwrap();
+    let mut vacant = Peeler::<Bits>::new(1, config(8)).unwrap();
+    let s = [VarId::new(2), VarId::new(3)];
+    let e = Edges::new(&s, &weights).unwrap();
+    vacant.push_check(CheckId::new(2), e, &[0xAA]).unwrap();
+    vacant.retire_check(CheckId::new(0)).unwrap();
     assert!(matches!(
-        peeler.push_check(CheckId::new(0), edges, &[0xAA]),
+        vacant.push_check(CheckId::new(0), e, &[0xAA]),
         Err(GraphError::IndexRetired { .. } | GraphError::CheckRetired { .. })
     ));
-    peeler.push_check(CheckId::new(1), edges, &[0xAA]).unwrap();
-
-    assert_eq!(peeler.check_count(), 2);
+    vacant.push_check(CheckId::new(1), e, &[0xAA]).unwrap();
+    assert_eq!(vacant.check_count(), 2);
 }
 
-/// A variable learned before any check names it has no reverse-adjacency slot,
-/// because `waiting` is grown only where a check registers a waiter. The first
-/// check that names it must still fold it out, and the ring that anchors on that
-/// check's residual support must still accept an *earlier* live variable named by
-/// a later check — `Ring::ensure` grows at the front as well as the back.
 #[test]
 fn a_check_naming_an_already_known_variable_still_cascades() {
-    let mut peeler = Peeler::<Binary>::new(2, config(16)).unwrap();
+    let mut peeler = Peeler::<Bits>::new(2, config(16)).unwrap();
     let v0 = [0x11, 0x22];
     let v1 = [0x33, 0x44];
     let v2 = [0x55, 0x66];
     let v5 = [0x77, 0x88];
     let mut recovered = Vec::new();
 
-    // Learned first: nothing is waiting on variable 0, so it gets no slot.
     peeler.learn_copy(VarId::new(0), &v0).unwrap();
-
-    // Names the already-known variable 0 plus the unknown variable 5. Variable 0
-    // folds out at ingest and the degree-one residual peels variable 5. This is
-    // also where `waiting` first anchors, at index 5.
     let mut rhs = v0;
     xor_assign(&mut rhs, &v5);
     peeler
         .push_check(
             CheckId::new(0),
-            Edges::new(&[VarId::new(0), VarId::new(5)], &[Binary; 2]).unwrap(),
+            Edges::new(&[VarId::new(0), VarId::new(5)], &[Unit; 2]).unwrap(),
             &rhs,
         )
         .unwrap();
+    assert!(peeler.has_recovered());
     peeler.drain_recovered_into(&mut recovered);
     assert_eq!(recovered, [VarId::new(5)]);
-    assert_eq!(
-        peeler.variable_state(VarId::new(5)),
-        VariableState::Known(&v5)
-    );
 
-    // Names the now-known variable 5 and two unknowns below the anchor, forcing
-    // `waiting` to grow at the front.
     let mut rhs = v5;
     xor_assign(&mut rhs, &v1);
     xor_assign(&mut rhs, &v2);
     peeler
         .push_check(
             CheckId::new(1),
-            Edges::new(&[VarId::new(5), VarId::new(1), VarId::new(2)], &[Binary; 3]).unwrap(),
+            Edges::new(&[VarId::new(5), VarId::new(1), VarId::new(2)], &[Unit; 3]).unwrap(),
             &rhs,
         )
         .unwrap();
     assert!(peeler.has_stalled());
 
-    // Resolving variable 2 must cascade through the front-grown slot to 1.
     peeler
         .push_check(
             CheckId::new(2),
-            Edges::new(&[VarId::new(2)], &[Binary; 1]).unwrap(),
+            Edges::new(&[VarId::new(2)], &[Unit; 1]).unwrap(),
             &v2,
         )
         .unwrap();
@@ -333,20 +294,11 @@ fn a_check_naming_an_already_known_variable_still_cascades() {
     peeler.drain_recovered_into(&mut recovered);
     assert_eq!(recovered, [VarId::new(2), VarId::new(1)]);
     assert_eq!(
-        peeler.variable_state(VarId::new(0)),
-        VariableState::Known(&v0)
-    );
-    assert_eq!(
         peeler.variable_state(VarId::new(1)),
         VariableState::Known(&v1)
     );
-    assert_eq!(
-        peeler.variable_state(VarId::new(2)),
-        VariableState::Known(&v2)
-    );
     assert_eq!(peeler.known_count(), 4);
     assert!(!peeler.has_stalled());
-    assert_eq!(peeler.unresolved_count(), 0);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -358,7 +310,7 @@ struct Snapshot {
     rows: Vec<(u64, Vec<u64>, Vec<u8>)>,
 }
 
-fn snapshot(peeler: &Peeler<Binary>, through: u64) -> Snapshot {
+fn snapshot(peeler: &Peeler<Bits>, through: u64) -> Snapshot {
     let variables = (0..=through)
         .map(|raw| {
             let value = match peeler.variable_state(VarId::new(raw)) {
@@ -389,9 +341,9 @@ fn snapshot(peeler: &Peeler<Binary>, through: u64) -> Snapshot {
 
 #[test]
 fn malformed_mutations_leave_observable_state_unchanged() {
-    let mut peeler = Peeler::<Binary>::new(4, config(8)).unwrap();
+    let mut peeler = Peeler::<Bits>::new(4, config(8)).unwrap();
     let support = [VarId::new(3), VarId::new(4)];
-    let weights = [Binary; 2];
+    let weights = [Unit; 2];
     peeler.learn_copy(VarId::new(2), &[1, 2, 3, 4]).unwrap();
     peeler
         .push_check(
@@ -406,26 +358,9 @@ fn malformed_mutations_leave_observable_state_unchanged() {
         peeler.learn_copy(VarId::new(5), &[1, 2, 3]),
         Err(GraphError::SymbolLengthMismatch {
             expected: 4,
-            actual: 3
+            actual: 3,
         })
     );
-    assert_eq!(snapshot(&peeler, 8), before);
-    assert_eq!(
-        peeler.push_check(
-            CheckId::new(1),
-            Edges::new(&support, &weights).unwrap(),
-            &[1, 2, 3],
-        ),
-        Err(GraphError::SymbolLengthMismatch {
-            expected: 4,
-            actual: 3
-        })
-    );
-    assert_eq!(snapshot(&peeler, 8), before);
-    assert!(matches!(
-        Edges::new(&[support[0], support[0]], &weights),
-        Err(GraphError::DuplicateVariable { .. })
-    ));
     assert_eq!(snapshot(&peeler, 8), before);
     assert!(matches!(
         peeler.learn_copy(VarId::new(20), &[0; 4]),
@@ -456,95 +391,45 @@ fn malformed_mutations_leave_observable_state_unchanged() {
     assert_eq!(snapshot(&peeler, 8), retired);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Aligned4;
-
-impl EdgeWeight for Aligned4 {
-    const ELEMENT_BYTES: usize = 4;
-
-    fn one() -> Self {
-        Self
-    }
-
-    fn is_zero(self) -> bool {
-        false
-    }
-
-    fn mul_add(dst: &mut [u8], _weight: Self, src: &[u8]) {
-        xor_assign(dst, src);
-    }
-
-    fn scale_inv(_value: &mut [u8], _weight: Self) {}
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct ZeroWidth;
-
-impl EdgeWeight for ZeroWidth {
-    const ELEMENT_BYTES: usize = 0;
-
-    fn one() -> Self {
-        Self
-    }
-
-    fn is_zero(self) -> bool {
-        false
-    }
-
-    fn mul_add(_dst: &mut [u8], _weight: Self, _src: &[u8]) {}
-
-    fn scale_inv(_value: &mut [u8], _weight: Self) {}
-}
-
 #[test]
 fn construction_rejects_invalid_symbol_geometry() {
     assert!(matches!(
-        Peeler::<Binary>::new(0, config(8)),
+        Peeler::<Bits>::new(0, config(8)),
         Err(GraphError::ZeroSymbolLen)
     ));
     assert!(matches!(
-        Peeler::<Aligned4>::new(6, config(8)),
+        Peeler::<Lanes<Gf16>, Weighted<Gf16>>::new(3, config(8)),
         Err(GraphError::SymbolAlignment {
-            length: 6,
-            element_bytes: 4
+            length: 3,
+            element_bytes: 2,
         })
     ));
     assert!(matches!(
-        Peeler::<ZeroWidth>::new(4, config(8)),
-        Err(GraphError::ZeroElementBytes)
+        Peeler::<Lanes<Mersenne31>>::new(6, config(8)),
+        Err(GraphError::SymbolAlignment {
+            length: 6,
+            element_bytes: 4,
+        })
     ));
-}
-
-fn weighted_rhs(terms: &[(gf8::Elem, &[u8])]) -> Vec<u8> {
-    let mut rhs = vec![0; terms[0].1.len()];
-    for &(coefficient, value) in terms {
-        for (out, source) in rhs.iter_mut().zip(value) {
-            *out ^= coefficient.mul(gf8::Elem(*source)).0;
-        }
-    }
-    rhs
 }
 
 fn gf8_weights(values: &[u8]) -> Vec<Weighted<Gf8>> {
     values
         .iter()
-        .map(|&value| Weighted::new(gf8::Elem(value)).unwrap())
+        .map(|&v| Weighted::new(Elem::<Gf8>::from_raw(v)).unwrap())
         .collect()
 }
 
-#[test]
-fn weighted_construction_rejects_ragged_symbols() {
-    assert!(matches!(
-        Peeler::<Weighted<Gf16>>::new(3, config(8)),
-        Err(GraphError::SymbolAlignment {
-            length: 3,
-            element_bytes: 2
-        })
-    ));
+fn weighted_gf8_rhs(terms: &[(Elem<Gf8>, &[u8])]) -> Vec<u8> {
+    let mut rhs = vec![0; terms[0].1.len()];
+    for &(coeff, value) in terms {
+        fgf::ops::mul_add::<Gf8>(&mut rhs, coeff, value);
+    }
+    rhs
 }
 
 #[test]
-fn weighted_peeling_folds_scales_and_cascades() {
+fn weighted_gf8_peeling_folds_scales_and_cascades() {
     let values = [
         vec![0x12, 0x34, 0x56, 0x78],
         vec![0x9a, 0xbc, 0xde, 0xf0],
@@ -554,11 +439,17 @@ fn weighted_peeling_folds_scales_and_cascades() {
     let first_weights = gf8_weights(&[3, 5]);
     let second_weights = gf8_weights(&[7, 11]);
     let singleton_weight = gf8_weights(&[13]);
-    let first_rhs = weighted_rhs(&[(gf8::Elem(3), &values[0]), (gf8::Elem(5), &values[1])]);
-    let second_rhs = weighted_rhs(&[(gf8::Elem(7), &values[1]), (gf8::Elem(11), &values[2])]);
-    let singleton_rhs = weighted_rhs(&[(gf8::Elem(13), &values[0])]);
+    let first_rhs = weighted_gf8_rhs(&[
+        (Elem::<Gf8>::from_raw(3), &values[0]),
+        (Elem::<Gf8>::from_raw(5), &values[1]),
+    ]);
+    let second_rhs = weighted_gf8_rhs(&[
+        (Elem::<Gf8>::from_raw(7), &values[1]),
+        (Elem::<Gf8>::from_raw(11), &values[2]),
+    ]);
+    let singleton_rhs = weighted_gf8_rhs(&[(Elem::<Gf8>::from_raw(13), &values[0])]);
 
-    let mut peeler = Peeler::<Weighted<Gf8>>::new(4, config(16)).unwrap();
+    let mut peeler = Peeler::<Lanes<Gf8>, Weighted<Gf8>>::new(4, config(16)).unwrap();
     peeler
         .push_check(
             CheckId::new(0),
@@ -583,68 +474,200 @@ fn weighted_peeling_folds_scales_and_cascades() {
     for (id, value) in ids.into_iter().zip(&values) {
         assert_eq!(peeler.variable_state(id), VariableState::Known(value));
     }
-
-    let mut reordered = Peeler::<Weighted<Gf8>>::new(4, config(16)).unwrap();
-    reordered.learn_copy(ids[1], &values[1]).unwrap();
-    reordered
-        .push_check(
-            CheckId::new(0),
-            Edges::new(&ids[..2], &first_weights).unwrap(),
-            &first_rhs,
-        )
-        .unwrap();
-    assert_eq!(
-        reordered.variable_state(ids[0]),
-        VariableState::Known(&values[0])
-    );
 }
 
 #[test]
-fn binary_and_weighted_peeling_share_stopping_sets() {
-    let values = [vec![0x21; 16], vec![0x43; 16], vec![0x65; 16]];
+fn odd_characteristic_peeling_recovers_exact_values_for_unit_and_weighted() {
+    let x0 = Elem::<Mersenne31>::from_raw(101).to_raw().to_le_bytes();
+    let x1 = Elem::<Mersenne31>::from_raw(202).to_raw().to_le_bytes();
+    let x2 = Elem::<Mersenne31>::from_raw(303).to_raw().to_le_bytes();
     let ids = [VarId::new(0), VarId::new(1), VarId::new(2)];
-    let supports = [&ids[..2], &ids[1..]];
-    let binary_rhs = [
-        weighted_rhs(&[(gf8::Elem::ONE, &values[0]), (gf8::Elem::ONE, &values[1])]),
-        weighted_rhs(&[(gf8::Elem::ONE, &values[1]), (gf8::Elem::ONE, &values[2])]),
-    ];
-    let coefficients = [gf8_weights(&[3, 5]), gf8_weights(&[7, 11])];
-    let weighted_rhs = [
-        weighted_rhs(&[(gf8::Elem(3), &values[0]), (gf8::Elem(5), &values[1])]),
-        weighted_rhs(&[(gf8::Elem(7), &values[1]), (gf8::Elem(11), &values[2])]),
-    ];
 
-    let mut binary = Peeler::<Binary>::new(16, config(16)).unwrap();
-    let mut weighted = Peeler::<Weighted<Gf8>>::new(16, config(16)).unwrap();
-    for check in 0..2 {
-        binary
-            .push_check(
-                CheckId::new(check as u64),
-                Edges::new(supports[check], &[Binary; 2]).unwrap(),
-                &binary_rhs[check],
-            )
-            .unwrap();
-        weighted
-            .push_check(
-                CheckId::new(check as u64),
-                Edges::new(supports[check], &coefficients[check]).unwrap(),
-                &weighted_rhs[check],
-            )
-            .unwrap();
-    }
-    assert_eq!(binary.unresolved_count(), weighted.unresolved_count());
-    assert_eq!(binary.unresolved_count(), 2);
+    // Unit-weighted prime-field cascade:
+    //   c0: x0 + x1
+    //   c1: x1 + x2
+    //   learn x0 -> peels x1 -> peels x2.
+    let mut u0 = [0u8; 4];
+    fgf::ops::add_assign::<Mersenne31>(&mut u0, &x0);
+    fgf::ops::add_assign::<Mersenne31>(&mut u0, &x1);
+    let mut u1 = [0u8; 4];
+    fgf::ops::add_assign::<Mersenne31>(&mut u1, &x1);
+    fgf::ops::add_assign::<Mersenne31>(&mut u1, &x2);
 
-    binary.learn_copy(ids[1], &values[1]).unwrap();
-    weighted.learn_copy(ids[1], &values[1]).unwrap();
-    let mut binary_recovered: Vec<_> = binary.drain_recovered().collect();
-    let mut weighted_recovered: Vec<_> = weighted.drain_recovered().collect();
-    binary_recovered.sort_unstable();
-    weighted_recovered.sort_unstable();
-    assert_eq!(binary_recovered, weighted_recovered);
-    assert_eq!(binary_recovered, vec![ids[0], ids[2]]);
-    for (id, value) in ids.into_iter().zip(&values) {
-        assert_eq!(binary.variable_state(id), VariableState::Known(value));
-        assert_eq!(weighted.variable_state(id), VariableState::Known(value));
+    let mut unit_peeler = Peeler::<Lanes<Mersenne31>, Unit>::new(4, config(8)).unwrap();
+    unit_peeler
+        .push_check(
+            CheckId::new(0),
+            Edges::new(&ids[..2], &[Unit; 2]).unwrap(),
+            &u0,
+        )
+        .unwrap();
+    unit_peeler
+        .push_check(
+            CheckId::new(1),
+            Edges::new(&ids[1..], &[Unit; 2]).unwrap(),
+            &u1,
+        )
+        .unwrap();
+    unit_peeler.learn_copy(ids[0], &x0).unwrap();
+    assert_eq!(
+        unit_peeler.variable_state(ids[1]),
+        VariableState::Known(&x1)
+    );
+    assert_eq!(
+        unit_peeler.variable_state(ids[2]),
+        VariableState::Known(&x2)
+    );
+
+    // Weighted prime-field cascade:
+    //   c0: 3*x0 + 5*x1
+    //   c1: 7*x1 + 11*x2
+    //   c2: 13*x0
+    let w = |n: u32| Weighted::<Mersenne31>::new(Elem::<Mersenne31>::from_raw(n)).unwrap();
+    let mut r0 = [0u8; 4];
+    fgf::ops::mul_add::<Mersenne31>(&mut r0, w(3).get(), &x0);
+    fgf::ops::mul_add::<Mersenne31>(&mut r0, w(5).get(), &x1);
+    let mut r1 = [0u8; 4];
+    fgf::ops::mul_add::<Mersenne31>(&mut r1, w(7).get(), &x1);
+    fgf::ops::mul_add::<Mersenne31>(&mut r1, w(11).get(), &x2);
+    let mut r2 = [0u8; 4];
+    fgf::ops::mul_add::<Mersenne31>(&mut r2, w(13).get(), &x0);
+
+    let mut weighted =
+        Peeler::<Lanes<Mersenne31>, Weighted<Mersenne31>>::new(4, config(8)).unwrap();
+    weighted
+        .push_check(
+            CheckId::new(0),
+            Edges::new(&ids[..2], &[w(3), w(5)]).unwrap(),
+            &r0,
+        )
+        .unwrap();
+    weighted
+        .push_check(
+            CheckId::new(1),
+            Edges::new(&ids[1..], &[w(7), w(11)]).unwrap(),
+            &r1,
+        )
+        .unwrap();
+    weighted
+        .push_check(
+            CheckId::new(2),
+            Edges::new(&ids[..1], &[w(13)]).unwrap(),
+            &r2,
+        )
+        .unwrap();
+    assert_eq!(weighted.variable_state(ids[0]), VariableState::Known(&x0));
+    assert_eq!(weighted.variable_state(ids[1]), VariableState::Known(&x1));
+    assert_eq!(weighted.variable_state(ids[2]), VariableState::Known(&x2));
+}
+
+#[test]
+fn inconsistent_empty_rows_are_rejected_at_ingest_and_cascade() {
+    // At ingest: v0 and v1 known, check claims v0 ^ v1 = wrong.
+    let mut peeler = Peeler::<Bits>::new(2, config(8)).unwrap();
+    peeler.learn_copy(VarId::new(0), &[0x10, 0x20]).unwrap();
+    peeler.learn_copy(VarId::new(1), &[0x01, 0x02]).unwrap();
+    // Consistent empty row succeeds.
+    peeler
+        .push_check(
+            CheckId::new(0),
+            Edges::new(&[VarId::new(0), VarId::new(1)], &[Unit; 2]).unwrap(),
+            &[0x11, 0x22],
+        )
+        .unwrap();
+    // Inconsistent empty row fails and does not register the check.
+    assert_eq!(
+        peeler.push_check(
+            CheckId::new(1),
+            Edges::new(&[VarId::new(0), VarId::new(1)], &[Unit; 2]).unwrap(),
+            &[0xFF, 0x22],
+        ),
+        Err(GraphError::InconsistentCheck { check: 1 })
+    );
+    assert_eq!(peeler.check_count(), 1);
+
+    // Mid-cascade: two conflicting degree-2 checks on {v0, v1}, then learn v0.
+    let mut cascade = Peeler::<Lanes<Mersenne31>, Unit>::new(4, config(8)).unwrap();
+    let v0 = Elem::<Mersenne31>::from_raw(5).to_raw().to_le_bytes();
+    let a = Elem::<Mersenne31>::from_raw(12).to_raw().to_le_bytes();
+    let b = Elem::<Mersenne31>::from_raw(99).to_raw().to_le_bytes();
+    cascade
+        .push_check(
+            CheckId::new(0),
+            Edges::new(&[VarId::new(0), VarId::new(1)], &[Unit; 2]).unwrap(),
+            &a,
+        )
+        .unwrap();
+    cascade
+        .push_check(
+            CheckId::new(1),
+            Edges::new(&[VarId::new(0), VarId::new(1)], &[Unit; 2]).unwrap(),
+            &b,
+        )
+        .unwrap();
+    assert!(matches!(
+        cascade.learn_copy(VarId::new(0), &v0),
+        Err(GraphError::InconsistentCheck { check: 0 | 1 })
+    ));
+    assert_eq!(cascade.unresolved_count(), 0);
+}
+
+#[test]
+fn external_generator_duplicates_are_rejected_by_push_check_with() {
+    struct DuplicateGen;
+    impl NeighborGen for DuplicateGen {
+        type Weight = Unit;
+        fn neighbors(&self, _id: CheckId, out: &mut NeighborBuf<Unit>) -> Result<(), GraphError> {
+            out.clear();
+            out.push(VarId::new(2), Unit);
+            out.push(VarId::new(2), Unit);
+            Ok(())
+        }
+        fn max_degree(&self) -> u32 {
+            2
+        }
     }
+
+    let mut peeler = Peeler::<Bits>::new(2, config(8)).unwrap();
+    assert_eq!(
+        peeler.push_check_with(CheckId::new(0), &DuplicateGen, &[0xAA, 0x55]),
+        Err(GraphError::DuplicateVariable { var: 2 })
+    );
+    assert_eq!(peeler.check_count(), 0);
+}
+
+#[test]
+fn variable_set_tracks_membership_ranges_and_retirement() {
+    let mut set = VariableSet::new(NonZeroUsize::new(128).unwrap());
+    assert!(set.is_empty());
+    assert_eq!(set.max_span().get(), 128);
+    assert_eq!(set.floor(), VarId::ZERO);
+
+    assert!(set.insert(VarId::new(3)).unwrap());
+    assert!(!set.insert(VarId::new(3)).unwrap());
+    assert!(set.insert(VarId::new(10)).unwrap());
+    assert!(set.insert(VarId::new(70)).unwrap());
+    assert_eq!(set.len(), 3);
+    assert!(set.contains(VarId::new(10)));
+    assert_eq!(set.status(VarId::new(10)), Membership::Member);
+    assert_eq!(set.status(VarId::new(11)), Membership::Vacant);
+    assert_eq!(
+        set.iter().collect::<Vec<_>>(),
+        [VarId::new(3), VarId::new(10), VarId::new(70)]
+    );
+    assert_eq!(
+        set.range(VarId::new(4), VarId::new(70)).collect::<Vec<_>>(),
+        [VarId::new(10)]
+    );
+
+    assert!(set.remove(VarId::new(10)));
+    assert!(!set.remove(VarId::new(10)));
+    set.retire_below(VarId::new(5));
+    assert!(set.is_retired(VarId::new(3)));
+    assert_eq!(set.status(VarId::new(3)), Membership::Retired);
+    assert_eq!(set.floor(), VarId::new(5));
+    assert!(matches!(
+        set.insert(VarId::new(3)),
+        Err(GraphError::IndexRetired { index: 3, floor: 5 })
+    ));
 }

@@ -37,7 +37,7 @@ use core::num::NonZeroUsize;
 
 /// State of one index in a [`Ring`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lookup<T> {
+pub(crate) enum Lookup<T> {
     /// The index has a slot.
     Live(T),
     /// The index has no slot but is not retired.
@@ -46,6 +46,7 @@ pub enum Lookup<T> {
     Retired,
 }
 
+#[cfg(test)]
 impl<T> Lookup<T> {
     /// The slot, discarding why there isn't one.
     #[inline]
@@ -64,7 +65,7 @@ impl<T> Lookup<T> {
     }
 }
 
-/// State of one index in an [`IndexSet`].
+/// State of one variable in a [`VariableSet`](crate::peel::VariableSet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Membership {
     /// The index is in the set.
@@ -110,7 +111,7 @@ fn checked_span(
 /// buffer: capacity follows the caller's retirement, bounded by the live-span
 /// limit given to [`new`](Ring::new).
 #[derive(Debug)]
-pub struct Ring<T> {
+pub(crate) struct Ring<T> {
     base: u64,
     /// Highest horizon ever retired. Retained so an emptied ring cannot
     /// re-anchor below it and silently resurrect a retired index.
@@ -165,14 +166,8 @@ impl<T: Default> Ring<T> {
         self.floor
     }
 
-    /// Configured maximum live span.
-    #[inline]
-    #[must_use]
-    pub fn max_span(&self) -> NonZeroUsize {
-        self.limit
-    }
-
     /// Number of live slots.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
@@ -180,6 +175,7 @@ impl<T: Default> Ring<T> {
     }
 
     /// True when no index has a slot.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -221,6 +217,7 @@ impl<T: Default> Ring<T> {
     }
 
     /// True when `index` is below the retirement horizon.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub fn is_retired(&self, index: u64) -> bool {
@@ -336,7 +333,7 @@ impl<T: Default> Ring<T> {
 
 /// Values dropped by [`Ring::retire_below`], oldest first.
 #[derive(Debug)]
-pub struct Drain<'a, T> {
+pub(crate) struct Drain<'a, T> {
     inner: vec_deque::Drain<'a, T>,
 }
 
@@ -369,7 +366,7 @@ const BITS: u64 = 64;
 /// Membership, insertion, and removal are bit operations, `len` is maintained
 /// rather than counted, and iteration is a word scan that skips empty words.
 #[derive(Debug)]
-pub struct IndexSet {
+pub(crate) struct IndexSet {
     base: u64,
     /// Highest horizon ever retired. Load-bearing here: retirement leaves `base`
     /// word-aligned *below* the horizon, so without this an insert into the

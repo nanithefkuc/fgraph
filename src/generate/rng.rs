@@ -1,22 +1,15 @@
-//! Deterministic PRNG and distinct-k sampling.
+//! Deterministic PRNG, distinct-k offset sampling, and unbiased non-zero field
+//! element sampling.
 //!
 //! A check symbol travels without its graph: both peers regenerate the identical
 //! edge set from the check's id alone. That makes reproducibility a wire
-//! property, so everything here is fixed by contract — a change to the
-//! generator, the sampling algorithm, or the draw order is a format break for
-//! every downstream consumer, not a refactor. The fixtures under `tests/data/`
-//! pin it.
-//!
-//! Sampling functions take `&mut SplitMix64` rather than a seed so that a degree
-//! draw and an edge draw compose into one reproducible stream. Drawing a degree
-//! from a separately-seeded generator would leave the two streams independent,
-//! which is how correlated-graph bugs get in.
-//!
-//! The public entry points validate before touching caller output, so a rejected
-//! request leaves the output buffer untouched rather than half-written.
+//! property, so everything here is fixed by contract. The fixtures under
+//! `tests/data/` pin it.
 
 use crate::error::GraphError;
+use crate::weight::Weighted;
 use core::num::NonZeroU32;
+use fgf::{Elem, Field, FieldElem};
 
 /// `SplitMix64` — a fast, high-quality PRNG with trivial state.
 ///
@@ -45,10 +38,7 @@ impl SplitMix64 {
 
     /// Uniform integer in `[0, bound)`.
     ///
-    /// Lemire's multiply-shift with rejection of the biased low band, so the
-    /// result is unbiased rather than merely cheap. The bound is
-    /// [`NonZeroU32`] because a zero bound has no uniform value — it is
-    /// unrepresentable rather than checked.
+    /// Lemire's multiply-shift with rejection of the biased low band.
     #[inline]
     pub fn below(&mut self, bound: NonZeroU32) -> u32 {
         let bound = bound.get();
@@ -65,13 +55,10 @@ impl SplitMix64 {
     }
 }
 
-/// Seed the edge stream of the check symbol `id` within the domain `domain_sep`.
+/// Seed the edge stream of check symbol `id` within domain `domain_sep`.
 ///
-/// The domain constant is the caller's to choose and is deliberately not baked
-/// into this crate: it keeps one consumer's edge stream distinct from another's
-/// over the same check ids, so it is a wire-compatibility decision. Mixing is
-/// [`SplitMix64`]'s job — a bare XOR is sufficient here precisely because its
-/// seeding step decorrelates nearby values.
+/// The domain constant is caller-supplied to keep distinct edge streams
+/// independent over the same check ids.
 #[inline]
 #[must_use]
 pub fn seed_for(id: u64, domain_sep: u64) -> u64 {
@@ -81,19 +68,13 @@ pub fn seed_for(id: u64, domain_sep: u64) -> u64 {
 /// Fill `out` with `out.len()` **distinct** offsets in `[0, span)`.
 ///
 /// Floyd's algorithm for sampling k distinct values from n: exactly k draws,
-/// distinctness enforced by a linear scan over the (small) output, no
-/// allocation. The result is a set, not a sorted sequence — the order carries no
-/// meaning, but it is fixed by contract, so do not sort in place and expect
-/// callers to agree.
-///
-/// A request for zero offsets consumes no draws, which is what lets a
-/// point-mass degree distribution leave the edge stream untouched.
+/// no allocation, fixed draw order. A request for zero offsets consumes no
+/// draws.
 ///
 /// # Errors
 ///
-/// [`GraphError::SampleSpanTooSmall`] when `out.len() > span`, since fewer
-/// available offsets than requested cannot yield a distinct set. Validated
-/// before any draw, so `out` and the generator are both untouched on error.
+/// [`GraphError::SampleSpanTooSmall`] when `out.len() > span`. Validated before
+/// any draw, so `out` and `rng` remain untouched on error.
 pub fn distinct_offsets(
     rng: &mut SplitMix64,
     span: u32,
@@ -116,10 +97,44 @@ pub fn distinct_offsets_seeded(seed: u64, span: u32, out: &mut [u32]) -> Result<
     distinct_offsets(&mut SplitMix64::new(seed), span, out)
 }
 
-/// Floyd's k-of-n, with the span precondition already established.
+/// Uniformly sample one non-zero element of `F` by masked rejection over the
+/// presentation indices `1..F::ORDER` via [`FieldElem::from_index`].
 ///
-/// Generators call this directly once they have validated their own geometry, so
-/// the check is not repeated per check symbol on the hot path.
+/// Each candidate draws one `u64` when `F::ORDER <= 2^64` and two little-endian
+/// `u64` words otherwise, masked to the bit length of `F::ORDER - 1`. Candidates
+/// equal to `0` or `>= F::ORDER` are rejected and consume a fresh candidate draw.
+/// This is unbiased for every finite field (binary towers, prime fields, and
+/// wide extensions alike).
+#[must_use]
+pub fn sample_nonzero<F: Field>(rng: &mut SplitMix64) -> Weighted<F> {
+    const {
+        assert!(F::ORDER >= 2, "field order must be at least 2");
+    }
+    let max_index = F::ORDER - 1;
+    let bits = 128 - max_index.leading_zeros();
+    let mask: u128 = if bits == 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    };
+    loop {
+        let candidate = if bits <= 64 {
+            u128::from(rng.next_u64()) & mask
+        } else {
+            let lo = rng.next_u64();
+            let hi = rng.next_u64();
+            (u128::from(lo) | (u128::from(hi) << 64)) & mask
+        };
+        if candidate != 0 && candidate < F::ORDER {
+            let elem = Elem::<F>::from_index(candidate)
+                .expect("masked candidate is strictly below F::ORDER");
+            return Weighted::new(elem)
+                .expect("non-zero presentation index maps to non-zero field element");
+        }
+    }
+}
+
+/// Floyd's k-of-n, with the span precondition already established.
 pub(crate) fn sample_distinct(rng: &mut SplitMix64, span: u32, out: &mut [u32]) {
     let k = out.len() as u32;
     debug_assert!(span >= k, "sample_distinct: span {span} < k {k}");
@@ -127,7 +142,6 @@ pub(crate) fn sample_distinct(rng: &mut SplitMix64, span: u32, out: &mut [u32]) 
         return;
     }
     for (count, j) in ((span - k)..span).enumerate() {
-        // `t` uniform in `[0, j]`; `j + 1` is non-zero by construction.
         let bound = NonZeroU32::new(j + 1).unwrap_or(NonZeroU32::MIN);
         let t = rng.below(bound);
         out[count] = if out[..count].contains(&t) { j } else { t };
@@ -137,8 +151,14 @@ pub(crate) fn sample_distinct(rng: &mut SplitMix64, span: u32, out: &mut [u32]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fgf::FiniteField;
+    use fgf::binary::{AES, Polynomial, Rijndael16};
+    use fgf::extension::{Extension, QuadMersenne31};
+    use fgf::prime::{Goldilocks, Mersenne31};
 
-    /// An arbitrary domain constant for tests. Consumers pick their own.
+    type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
+    type Gf16 = FiniteField<2, 16, Extension<Rijndael16, 2>>;
+
     const DOMAIN: u64 = 0xA5A5_5A5A_C3C3_3C3C;
 
     fn nz(n: u32) -> NonZeroU32 {
@@ -181,11 +201,7 @@ mod tests {
         let mut rng = SplitMix64::new(1);
         let before = rng.clone();
         distinct_offsets(&mut rng, 8, &mut []).unwrap();
-        assert_eq!(
-            rng.0, before.0,
-            "an empty request must not touch the stream"
-        );
-        // Zero offsets are satisfiable even from an empty domain.
+        assert_eq!(rng.0, before.0);
         distinct_offsets(&mut rng, 0, &mut []).unwrap();
         assert_eq!(rng.0, before.0);
     }
@@ -201,33 +217,22 @@ mod tests {
                 requested: 3
             })
         );
-        assert_eq!(out, [7; 3], "rejected call wrote output");
+        assert_eq!(out, [7; 3]);
     }
 
     #[test]
-    fn below_is_in_range() {
+    fn below_is_in_range_and_roughly_uniform() {
         let mut rng = SplitMix64::new(123);
         for bound in [1u32, 2, 3, 7, 255, 256, 1000] {
             for _ in 0..1000 {
                 assert!(rng.below(nz(bound)) < bound);
             }
         }
-    }
-
-    /// A bound of one has a single valid answer and must not consume the
-    /// rejection loop forever.
-    #[test]
-    fn below_one_is_always_zero() {
         let mut rng = SplitMix64::new(0);
         for _ in 0..100 {
             assert_eq!(rng.below(NonZeroU32::MIN), 0);
         }
-    }
 
-    /// `below` must not be merely in-range: the rejection band exists to keep it
-    /// unbiased. A bound that divides 2^32 badly is where bias would show.
-    #[test]
-    fn below_is_roughly_uniform() {
         const BOUND: u32 = 3;
         const DRAWS: u32 = 60_000;
         let mut counts = [0u32; BOUND as usize];
@@ -237,17 +242,10 @@ mod tests {
         }
         let expected = DRAWS / BOUND;
         for (v, &c) in counts.iter().enumerate() {
-            let dev = c.abs_diff(expected);
-            assert!(
-                dev * 50 < expected,
-                "value {v} appeared {c} times, expected about {expected}"
-            );
+            assert!(c.abs_diff(expected) * 50 < expected, "value {v}: {c}");
         }
     }
 
-    /// The composition the generators rely on: consuming a degree from
-    /// the same stream must shift the offsets, or degree and edges would be
-    /// independent streams keyed on one seed.
     #[test]
     fn draws_before_sampling_shift_the_stream() {
         let mut plain = [0u32; 3];
@@ -259,5 +257,29 @@ mod tests {
         distinct_offsets(&mut rng, 64, &mut shifted).unwrap();
 
         assert_ne!(plain, shifted);
+    }
+
+    #[test]
+    fn sample_nonzero_works_across_binary_prime_and_wide_fields() {
+        let mut rng = SplitMix64::new(seed_for(42, 0xD1CE_C0EF_FEE1_DEAD));
+        let gf8_draws: [Elem<Gf8>; 4] =
+            core::array::from_fn(|_| sample_nonzero::<Gf8>(&mut rng).get());
+        assert_eq!(
+            gf8_draws,
+            [
+                Elem::<Gf8>::from_raw(0x5e),
+                Elem::<Gf8>::from_raw(0x8e),
+                Elem::<Gf8>::from_raw(0xa7),
+                Elem::<Gf8>::from_raw(0x47),
+            ]
+        );
+
+        let mut rng = SplitMix64::new(0x1234_5678);
+        for _ in 0..128 {
+            assert!(!sample_nonzero::<Gf16>(&mut rng).get().is_zero());
+            assert!(!sample_nonzero::<Mersenne31>(&mut rng).get().is_zero());
+            assert!(!sample_nonzero::<Goldilocks>(&mut rng).get().is_zero());
+            assert!(!sample_nonzero::<QuadMersenne31>(&mut rng).get().is_zero());
+        }
     }
 }

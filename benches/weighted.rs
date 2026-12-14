@@ -1,9 +1,14 @@
-//! Weighted-peeling throughput, isolated so its monomorphizations cannot perturb
-//! the binary benchmark executable used for regression comparisons.
+//! Weighted-peeling throughput, isolated from the binary benchmark executable.
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use fgf::{Gf8, gf8};
-use sgraph::{CheckId, Edges, Peeler, PoolConfig, VarId, Weighted};
+use fgf::binary::{AES, Polynomial};
+use fgf::{Elem, FiniteField};
+
+type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
+use fgraph::peel::{Peeler, PoolConfig};
+use fgraph::topology::Edges;
+use fgraph::weight::{Lanes, Weighted};
+use fgraph::{CheckId, VarId};
 use std::hint::black_box;
 use std::num::NonZeroUsize;
 
@@ -17,13 +22,13 @@ fn weighted_cascade(c: &mut Criterion) {
             let span = NonZeroUsize::new(1024).expect("non-zero span");
             let config = PoolConfig::new(span, span).with_pool_capacity(1024);
             let mut peeler =
-                Peeler::<Weighted<Gf8>>::new(SYMBOL_LEN, config).expect("valid peeler");
+                Peeler::<Lanes<Gf8>, Weighted<Gf8>>::new(SYMBOL_LEN, config).expect("valid peeler");
             let rhs = [0xA5u8; SYMBOL_LEN];
             let pair_weights = [
-                Weighted::new(gf8::Elem(3)).expect("non-zero"),
-                Weighted::new(gf8::Elem(5)).expect("non-zero"),
+                Weighted::new(Elem::<Gf8>::from_raw(3)).expect("non-zero"),
+                Weighted::new(Elem::<Gf8>::from_raw(5)).expect("non-zero"),
             ];
-            let singleton_weight = [Weighted::new(gf8::Elem(7)).expect("non-zero")];
+            let singleton_weight = [Weighted::new(Elem::<Gf8>::from_raw(7)).expect("non-zero")];
             let mut recovered: Vec<VarId> = Vec::with_capacity(hops as usize + 1);
             let mut round = 0u64;
 

@@ -19,7 +19,7 @@
 //! charter's invariant 2, and the fixtures under `tests/data/`.
 
 use crate::error::GraphError;
-use crate::rng::SplitMix64;
+use crate::generate::SplitMix64;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::num::{NonZeroU32, NonZeroU64};

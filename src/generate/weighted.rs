@@ -1,32 +1,16 @@
 //! Uniform topology with deterministic non-zero field coefficients.
 
+use super::rng::{SplitMix64, sample_nonzero, seed_for};
 use super::uniform::{MAX_DOMAIN, check_degree, draw_offsets};
 use super::{NeighborBuf, NeighborGen};
 use crate::degree::DegreeDistribution;
 use crate::error::GraphError;
 use crate::id::{CheckId, VarId};
-use crate::rng::{SplitMix64, seed_for};
 use crate::weight::Weighted;
 use core::marker::PhantomData;
-use fgf::FieldKernels;
+use fgf::Field;
 
-/// Draw one non-zero field element.
-///
-/// One `next_u64` supplies each candidate in little-endian field encoding; zero
-/// is rejected and consumes another complete draw. `fgf`'s sealed field set has
-/// elements no wider than eight bytes, so every candidate comes from one draw.
-fn draw_weight<F: FieldKernels>(rng: &mut SplitMix64) -> Weighted<F> {
-    debug_assert!(F::BYTES <= size_of::<u64>());
-    loop {
-        let encoded = rng.next_u64().to_le_bytes();
-        let value = F::read(&encoded[..F::BYTES]);
-        if let Some(weight) = Weighted::new(value) {
-            return weight;
-        }
-    }
-}
-
-fn fill_weighted<F: FieldKernels + 'static>(
+fn fill_weighted<F: Field + 'static>(
     out: &mut NeighborBuf<Weighted<F>>,
     count: usize,
     base: u64,
@@ -34,21 +18,19 @@ fn fill_weighted<F: FieldKernels + 'static>(
     weight_domain_sep: u64,
 ) {
     let mut rng = SplitMix64::new(seed_for(id.get(), weight_domain_sep));
-    out.fill_from_offsets_with(count, |offset| {
+    out.fill_trusted_offsets_with(count, |offset| {
         (
             VarId::new(base + u64::from(offset)),
-            draw_weight::<F>(&mut rng),
+            sample_nonzero::<F>(&mut rng),
         )
     });
 }
 
 /// Distinct uniformly sampled variables over a fixed block, with deterministic
-/// non-zero coefficients over `F`.
+/// non-zero coefficients over any [`fgf::Field`].
 ///
-/// Topology and weights use separate caller-chosen domain separators. The
-/// topology stream is therefore byte-identical to [`super::Uniform`] configured
-/// with the same degree and topology separator, while coefficient draws cannot
-/// perturb its offsets.
+/// Topology and weights use separate caller-chosen domain separators so the
+/// topology stream is byte-identical to [`super::Uniform`].
 #[derive(Debug, Clone)]
 pub struct WeightedUniform<F, D> {
     span: u32,
@@ -59,7 +41,7 @@ pub struct WeightedUniform<F, D> {
     field: PhantomData<F>,
 }
 
-impl<F: FieldKernels, D: DegreeDistribution> WeightedUniform<F, D> {
+impl<F: Field, D: DegreeDistribution> WeightedUniform<F, D> {
     /// A weighted generator over variables `0..domain`.
     ///
     /// # Errors
@@ -96,7 +78,7 @@ impl<F: FieldKernels, D: DegreeDistribution> WeightedUniform<F, D> {
     }
 }
 
-impl<F: FieldKernels + 'static, D: DegreeDistribution> NeighborGen for WeightedUniform<F, D> {
+impl<F: Field + 'static, D: DegreeDistribution> NeighborGen for WeightedUniform<F, D> {
     type Weight = Weighted<F>;
 
     fn neighbors(
@@ -111,7 +93,7 @@ impl<F: FieldKernels + 'static, D: DegreeDistribution> NeighborGen for WeightedU
             self.max_degree,
             &self.degree,
             out,
-        );
+        )?;
         fill_weighted(out, count, 0, id, self.weight_domain_sep);
         Ok(())
     }
@@ -123,7 +105,7 @@ impl<F: FieldKernels + 'static, D: DegreeDistribution> NeighborGen for WeightedU
 }
 
 /// Distinct uniformly sampled variables over a sliding window, with
-/// deterministic non-zero coefficients over `F`.
+/// deterministic non-zero coefficients over any [`fgf::Field`].
 #[derive(Debug, Clone)]
 pub struct WeightedWindowedUniform<F, D> {
     base: u64,
@@ -135,10 +117,8 @@ pub struct WeightedWindowedUniform<F, D> {
     field: PhantomData<F>,
 }
 
-impl<F: FieldKernels, D: DegreeDistribution> WeightedWindowedUniform<F, D> {
+impl<F: Field, D: DegreeDistribution> WeightedWindowedUniform<F, D> {
     /// A weighted generator over variables `base..base + span`.
-    ///
-    /// Degree is clamped to `span`, matching [`super::WindowedUniform`].
     ///
     /// # Errors
     ///
@@ -187,9 +167,7 @@ impl<F: FieldKernels, D: DegreeDistribution> WeightedWindowedUniform<F, D> {
     }
 }
 
-impl<F: FieldKernels + 'static, D: DegreeDistribution> NeighborGen
-    for WeightedWindowedUniform<F, D>
-{
+impl<F: Field + 'static, D: DegreeDistribution> NeighborGen for WeightedWindowedUniform<F, D> {
     type Weight = Weighted<F>;
 
     fn neighbors(
@@ -204,7 +182,7 @@ impl<F: FieldKernels + 'static, D: DegreeDistribution> NeighborGen
             self.max_degree,
             &self.degree,
             out,
-        );
+        )?;
         fill_weighted(out, count, self.base, id, self.weight_domain_sep);
         Ok(())
     }
@@ -218,29 +196,36 @@ impl<F: FieldKernels + 'static, D: DegreeDistribution> NeighborGen
 #[cfg(test)]
 mod tests {
     use super::{WeightedUniform, WeightedWindowedUniform};
-    use crate::{
-        Binary, CheckId, Constant, EdgeWeight, NeighborBuf, NeighborGen, Uniform, WindowedUniform,
-    };
+    use crate::degree::Constant;
+    use crate::generate::{NeighborBuf, NeighborGen, Uniform, WindowedUniform};
+    use crate::weight::{Coefficient, Unit};
+    use crate::{CheckId, GraphError};
     use alloc::vec::Vec;
-    use fgf::{Gf8, gf8};
+    use fgf::binary::{AES, Polynomial};
+    use fgf::extension::QuadMersenne31;
+    use fgf::prime::Mersenne31;
+    use fgf::{Elem, FiniteField};
+
+    type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
 
     const TOPOLOGY_DOMAIN: u64 = 0xA5A5_5A5A_C3C3_3C3C;
     const WEIGHT_DOMAIN: u64 = 0xD1CE_C0EF_FEE1_DEAD;
 
     #[test]
-    fn weighted_topology_matches_binary_and_draw_order_is_pinned() {
+    fn weighted_topology_matches_unit_and_draw_order_is_pinned() {
         let degree = Constant::new(4).unwrap();
-        let binary = Uniform::new(64, degree, TOPOLOGY_DOMAIN).unwrap();
+        let unit = Uniform::new(64, degree, TOPOLOGY_DOMAIN).unwrap();
         let weighted =
             WeightedUniform::<Gf8, _>::new(64, degree, TOPOLOGY_DOMAIN, WEIGHT_DOMAIN).unwrap();
-        let mut binary_out: NeighborBuf<Binary> = NeighborBuf::with_capacity(4);
+        assert_eq!(weighted.domain(), 64);
+        let mut unit_out: NeighborBuf<Unit> = NeighborBuf::with_capacity(4);
         let mut weighted_out = NeighborBuf::with_capacity(4);
-        binary.neighbors(CheckId::new(42), &mut binary_out).unwrap();
+        unit.neighbors(CheckId::new(42), &mut unit_out).unwrap();
         weighted
             .neighbors(CheckId::new(42), &mut weighted_out)
             .unwrap();
 
-        assert_eq!(weighted_out.support(), binary_out.support());
+        assert_eq!(weighted_out.support(), unit_out.support());
         assert_eq!(
             weighted_out
                 .weights()
@@ -248,10 +233,10 @@ mod tests {
                 .map(|weight| weight.get())
                 .collect::<Vec<_>>(),
             [
-                gf8::Elem(0x5e),
-                gf8::Elem(0x8e),
-                gf8::Elem(0xa7),
-                gf8::Elem(0x47)
+                Elem::<Gf8>::from_raw(0x5e),
+                Elem::<Gf8>::from_raw(0x8e),
+                Elem::<Gf8>::from_raw(0xa7),
+                Elem::<Gf8>::from_raw(0x47),
             ]
         );
     }
@@ -267,29 +252,84 @@ mod tests {
         .unwrap();
         let mut out = NeighborBuf::with_capacity(1);
         generator.neighbors(CheckId::new(88), &mut out).unwrap();
-        assert_eq!(out.weights()[0].get(), gf8::Elem(0x3e));
+        assert_eq!(out.weights()[0].get(), Elem::<Gf8>::from_raw(0x3e));
     }
 
     #[test]
-    fn weighted_window_clamps_degree_without_changing_topology() {
+    fn weighted_window_clamps_degree_and_supports_wide_prime_fields() {
         let degree = Constant::new(8).unwrap();
-        let binary = WindowedUniform::new(100, 3, degree, TOPOLOGY_DOMAIN).unwrap();
-        let weighted =
-            WeightedWindowedUniform::<Gf8, _>::new(100, 3, degree, TOPOLOGY_DOMAIN, WEIGHT_DOMAIN)
-                .unwrap();
-        let mut binary_out = NeighborBuf::with_capacity(3);
-        let mut weighted_out = NeighborBuf::with_capacity(3);
-        binary.neighbors(CheckId::new(9), &mut binary_out).unwrap();
-        weighted
-            .neighbors(CheckId::new(9), &mut weighted_out)
+        let unit = WindowedUniform::new(100, 3, degree, TOPOLOGY_DOMAIN).unwrap();
+        let weighted_m31 = WeightedWindowedUniform::<Mersenne31, _>::new(
+            100,
+            3,
+            degree,
+            TOPOLOGY_DOMAIN,
+            WEIGHT_DOMAIN,
+        )
+        .unwrap();
+        let weighted_qm31 = WeightedWindowedUniform::<QuadMersenne31, _>::new(
+            100,
+            3,
+            degree,
+            TOPOLOGY_DOMAIN,
+            WEIGHT_DOMAIN,
+        )
+        .unwrap();
+        assert_eq!(weighted_m31.base(), 100);
+        assert_eq!(weighted_m31.span(), 3);
+
+        let mut unit_out = NeighborBuf::with_capacity(3);
+        let mut m31_out = NeighborBuf::with_capacity(3);
+        let mut qm31_out = NeighborBuf::with_capacity(3);
+        unit.neighbors(CheckId::new(9), &mut unit_out).unwrap();
+        weighted_m31
+            .neighbors(CheckId::new(9), &mut m31_out)
             .unwrap();
-        assert_eq!(weighted_out.support(), binary_out.support());
-        assert_eq!(weighted_out.len(), 3);
-        assert!(
-            weighted_out
-                .weights()
-                .iter()
-                .all(|weight| !weight.is_zero())
+        weighted_qm31
+            .neighbors(CheckId::new(9), &mut qm31_out)
+            .unwrap();
+
+        assert_eq!(m31_out.support(), unit_out.support());
+        assert_eq!(qm31_out.support(), unit_out.support());
+        assert!(m31_out.weights().iter().all(|w| !w.is_zero()));
+        assert!(qm31_out.weights().iter().all(|w| !w.get().is_zero()));
+
+        // Error paths on weighted constructors.
+        assert_eq!(
+            WeightedUniform::<Gf8, _>::new(0, degree, TOPOLOGY_DOMAIN, WEIGHT_DOMAIN).unwrap_err(),
+            GraphError::EmptyDomain
+        );
+        assert_eq!(
+            WeightedUniform::<Gf8, _>::new(
+                u64::from(u32::MAX) + 1,
+                Constant::new(1).unwrap(),
+                TOPOLOGY_DOMAIN,
+                WEIGHT_DOMAIN
+            )
+            .unwrap_err(),
+            GraphError::DomainTooLarge {
+                domain: u64::from(u32::MAX) + 1,
+                max: u64::from(u32::MAX),
+            }
+        );
+        assert_eq!(
+            WeightedWindowedUniform::<Gf8, _>::new(0, 0, degree, TOPOLOGY_DOMAIN, WEIGHT_DOMAIN)
+                .unwrap_err(),
+            GraphError::EmptyDomain
+        );
+        assert_eq!(
+            WeightedWindowedUniform::<Gf8, _>::new(
+                u64::MAX,
+                2,
+                degree,
+                TOPOLOGY_DOMAIN,
+                WEIGHT_DOMAIN
+            )
+            .unwrap_err(),
+            GraphError::DomainOverflow {
+                base: u64::MAX,
+                span: 2,
+            }
         );
     }
 }

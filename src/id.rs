@@ -1,13 +1,7 @@
-//! Variable and check identifiers.
+//! Variable, check, and edge identifiers.
 //!
-//! A Tanner graph has two kinds of node and they are easy to confuse: a
-//! retirement horizon is a variable index, while the ring it retires from is
-//! keyed by check id. These newtypes make that mix-up a compile error at no
-//! runtime cost.
-//!
-//! Storage stays keyed by raw `u64` — one [`Ring`](crate::index::Ring) holds
-//! check rows while another holds per-variable adjacency, so the container is
-//! agnostic and the identifiers live at the public boundary.
+//! A Tanner graph has distinct index spaces for variables, checks, and resident
+//! edges. Transparent newtypes prevent mixing them at zero runtime cost.
 
 /// A variable node: one source symbol, known or unknown.
 #[repr(transparent)]
@@ -19,8 +13,14 @@ pub struct VarId(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct CheckId(pub u64);
 
+/// A resident edge in a static [`TannerGraph`](crate::topology::TannerGraph),
+/// numbered in canonical check-row order.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct EdgeId(pub u32);
+
 macro_rules! id_impls {
-    ($name:ident, $what:literal) => {
+    ($name:ident, $raw:ty, $what:literal) => {
         impl $name {
             #[doc = concat!("The lowest ", $what, " identifier.")]
             pub const ZERO: Self = Self(0);
@@ -28,26 +28,26 @@ macro_rules! id_impls {
             #[doc = concat!("Wrap a raw index as a ", $what, " identifier.")]
             #[inline]
             #[must_use]
-            pub const fn new(raw: u64) -> Self {
+            pub const fn new(raw: $raw) -> Self {
                 Self(raw)
             }
 
             /// The underlying index.
             #[inline]
             #[must_use]
-            pub const fn get(self) -> u64 {
+            pub const fn get(self) -> $raw {
                 self.0
             }
         }
 
-        impl From<u64> for $name {
+        impl From<$raw> for $name {
             #[inline]
-            fn from(raw: u64) -> Self {
+            fn from(raw: $raw) -> Self {
                 Self(raw)
             }
         }
 
-        impl From<$name> for u64 {
+        impl From<$name> for $raw {
             #[inline]
             fn from(id: $name) -> Self {
                 id.0
@@ -62,18 +62,21 @@ macro_rules! id_impls {
     };
 }
 
-id_impls!(VarId, "variable");
-id_impls!(CheckId, "check");
+id_impls!(VarId, u64, "variable");
+id_impls!(CheckId, u64, "check");
+id_impls!(EdgeId, u32, "edge");
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
     use core::mem::size_of;
 
     #[test]
-    fn ids_are_transparent_over_u64() {
+    fn ids_are_transparent() {
         assert_eq!(size_of::<VarId>(), size_of::<u64>());
         assert_eq!(size_of::<CheckId>(), size_of::<u64>());
+        assert_eq!(size_of::<EdgeId>(), size_of::<u32>());
     }
 
     #[test]
@@ -81,13 +84,23 @@ mod tests {
         for raw in [0u64, 1, 42, u64::MAX] {
             assert_eq!(u64::from(VarId::from(raw)), raw);
             assert_eq!(CheckId::new(raw).get(), raw);
+            assert_eq!(format!("{}", VarId::new(raw)), format!("{raw}"));
+            assert_eq!(format!("{}", CheckId::new(raw)), format!("{raw}"));
+        }
+        for raw in [0u32, 1, 42, u32::MAX] {
+            assert_eq!(u32::from(EdgeId::from(raw)), raw);
+            assert_eq!(EdgeId::new(raw).get(), raw);
+            assert_eq!(format!("{}", EdgeId::new(raw)), format!("{raw}"));
         }
         assert_eq!(VarId::ZERO.get(), 0);
+        assert_eq!(CheckId::ZERO.get(), 0);
+        assert_eq!(EdgeId::ZERO.get(), 0);
     }
 
     #[test]
     fn ids_order_by_index() {
         assert!(VarId(1) < VarId(2));
         assert!(CheckId(u64::MAX) > CheckId(0));
+        assert!(EdgeId(1) < EdgeId(2));
     }
 }
