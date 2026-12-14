@@ -1,0 +1,45 @@
+[package]
+name = "fgraph-compare"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+license = "MIT"
+description = "Permissive competitor comparison harness and native baseline suite for fgraph"
+
+[workspace]
+
+[dependencies]
+fgraph = { path = "../..", features = ["std", "simd", "simd512", "residual"] }
+fgf = { version = "=4.5.0", features = ["std", "simd", "simd512"] }
+gfm = { version = "=2.2.3", features = ["std", "simd", "simd512"] }
+
+# Permissive (MIT / Apache-2.0) competitors only.
+# NOTE: `fountain-arena-operator` is AGPL-3.0-only and is strictly excluded.
+# NOTE: `fountain_operators 2.3.0`'s `simd` feature fails to compile on x86_64
+# upstream (`gf_kernels/avx2.rs` missing `super::portable` import), so we use
+# its slab-backed `SlabDataOperator` with default portable kernel.
+fountain_engine = "=2.3.0"
+fountain_scheme = "=2.3.0"
+fountain_operators = { version = "=2.3.0", default-features = false }
+fountaincode = "=0.0.8"
+ldpc-toolbox = "=0.12.0"
+sprs = { version = "=0.11.6", default-features = false }
+
+[dev-dependencies]
+criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
+
+[build-dependencies]
+cc = "1"
+
+[[bench]]
+name = "compare"
+harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1

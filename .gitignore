@@ -1,2 +1,4 @@
 /target
 /.plans
+/benches/compare/target
+/benches/compare/Cargo.lock
