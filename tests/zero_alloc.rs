@@ -4,12 +4,9 @@
 //! cannot contaminate the allocation counter.
 
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use fgf::binary::{AES, Polynomial};
 use fgf::prime::Mersenne31;
 use fgf::{Elem, FiniteField};
-
-type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
 use fgraph::degree::Constant;
 use fgraph::generate::{NeighborBuf, NeighborGen, WindowedUniform};
 use fgraph::peel::{Peeler, PoolConfig, VariableState};
@@ -17,19 +14,45 @@ use fgraph::topology::{Edges, TannerGraph};
 use fgraph::weight::{Bits, Lanes, Unit, Weighted};
 use fgraph::{CheckId, VarId};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
+
+thread_local! {
+    // Per-thread tally: libtest runs each `#[test]` on its own worker thread,
+    // so a process-global counter would also see the harness thread's
+    // allocations and flake. A `const` initializer avoids lazy TLS init so
+    // touching it inside the allocator hook never re-enters `alloc`.
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn alloc_count() -> usize {
+    ALLOCS.with(Cell::get)
+}
+
+fn record_alloc() {
+    let _ = ALLOCS.try_with(|n| n.set(n.get().wrapping_add(1)));
+}
 
 struct Counting;
 
+// SAFETY:
+// ALLOCATION CONTRACT
+// SINCE: `alloc`, `alloc_zeroed`, `dealloc`, and `realloc` forward unchanged
+//        layouts and pointers to `System`.
+// THUS: returned storage and its release satisfy the `GlobalAlloc` contract.
+// THREAD SAFETY & UNWINDING
+// SINCE: `ALLOCS` is a const-initialized thread-local `Cell` updated via
+//        `try_with` and wrapping arithmetic, and `System` is thread-safe.
+// THUS: allocator callbacks neither race nor unwind.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Relaxed);
+        record_alloc();
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Relaxed);
+        record_alloc();
         unsafe { System.alloc_zeroed(layout) }
     }
 
@@ -38,7 +61,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Relaxed);
+        record_alloc();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -70,7 +93,7 @@ fn warm_edge_generation_never_allocates() {
         .neighbors(CheckId::new(0), &mut buf)
         .expect("generates");
 
-    let before = ALLOCS.load(Relaxed);
+    let before = alloc_count();
     for id in 0..10_000u64 {
         generator
             .neighbors(CheckId::new(id), &mut buf)
@@ -79,7 +102,7 @@ fn warm_edge_generation_never_allocates() {
         let edges = buf.edges().expect("generated edges validate");
         assert_eq!(edges.len(), 5);
     }
-    let counted = ALLOCS.load(Relaxed) - before;
+    let counted = alloc_count() - before;
     assert_eq!(
         counted, 0,
         "warm edge generation allocated {counted} times over 10k checks"
@@ -88,11 +111,11 @@ fn warm_edge_generation_never_allocates() {
 
 fn growing_a_unit_weight_vector_never_allocates() {
     let mut weights: Vec<Unit> = Vec::new();
-    let before = ALLOCS.load(Relaxed);
+    let before = alloc_count();
     for _ in 0..1_000_000 {
         weights.push(Unit);
     }
-    let counted = ALLOCS.load(Relaxed) - before;
+    let counted = alloc_count() - before;
     assert_eq!(weights.len(), 1_000_000);
     assert_eq!(counted, 0, "growing Vec<Unit> allocated {counted} times");
 }
@@ -102,7 +125,7 @@ fn unit_weight_operations_are_free() {
     let mut support: Vec<VarId> = Vec::with_capacity(DEGREE);
     let mut weights: Vec<Unit> = Vec::with_capacity(DEGREE);
 
-    let before = ALLOCS.load(Relaxed);
+    let before = alloc_count();
     for round in 0..10_000u64 {
         support.clear();
         weights.clear();
@@ -115,7 +138,7 @@ fn unit_weight_operations_are_free() {
             weights.swap_remove(0);
         }
     }
-    let counted = ALLOCS.load(Relaxed) - before;
+    let counted = alloc_count() - before;
     assert_eq!(
         counted, 0,
         "steady-state support churn allocated {counted} times"
@@ -136,11 +159,11 @@ fn warm_bits_peeling_stream_never_allocates() {
         peel_two_bits(&mut peeler, &mut recovered, batch);
     }
 
-    let before = ALLOCS.load(Relaxed);
+    let before = alloc_count();
     for batch in WARM_BATCHES..WARM_BATCHES + MEASURED_BATCHES {
         peel_two_bits(&mut peeler, &mut recovered, batch);
     }
-    let counted = ALLOCS.load(Relaxed) - before;
+    let counted = alloc_count() - before;
     assert_eq!(
         counted, 0,
         "warmed Bits peeling stream allocated {counted} times"
@@ -162,11 +185,11 @@ fn warm_weighted_gf8_peeling_stream_never_allocates() {
         peel_two_weighted_gf8(&mut peeler, &mut recovered, batch);
     }
 
-    let before = ALLOCS.load(Relaxed);
+    let before = alloc_count();
     for batch in WARM_BATCHES..WARM_BATCHES + MEASURED_BATCHES {
         peel_two_weighted_gf8(&mut peeler, &mut recovered, batch);
     }
-    let counted = ALLOCS.load(Relaxed) - before;
+    let counted = alloc_count() - before;
     assert_eq!(
         counted, 0,
         "warmed weighted GF(2^8) peeling stream allocated {counted} times"
@@ -187,11 +210,11 @@ fn warm_prime_unit_peeling_stream_never_allocates() {
         peel_two_prime_unit(&mut peeler, &mut recovered, batch);
     }
 
-    let before = ALLOCS.load(Relaxed);
+    let before = alloc_count();
     for batch in WARM_BATCHES..WARM_BATCHES + MEASURED_BATCHES {
         peel_two_prime_unit(&mut peeler, &mut recovered, batch);
     }
-    let counted = ALLOCS.load(Relaxed) - before;
+    let counted = alloc_count() - before;
     assert_eq!(
         counted, 0,
         "warmed Mersenne31 unit peeling stream allocated {counted} times"
@@ -335,13 +358,13 @@ fn tanner_graph_syndrome_evaluation_never_allocates() {
     let bits = [1u8, 0, 1, 0, 1, 0, 1];
     let mut hard = [0u8; 3];
 
-    let before = ALLOCS.load(Relaxed);
+    let before = alloc_count();
     for _ in 0..1_000 {
         graph.syndrome_hard(&bits, &mut hard);
         graph.eval_all_bits(&symbols, 64, &mut out);
         graph.eval_all_lanes::<Gf8>(&symbols, 64, &mut out);
     }
-    let counted = ALLOCS.load(Relaxed) - before;
+    let counted = alloc_count() - before;
     assert_eq!(
         counted, 0,
         "TannerGraph syndrome evaluation allocated {counted} times"
@@ -385,7 +408,7 @@ fn warm_residual_snapshot_never_allocates() {
         unknowns.retire_below(VarId::new(base + 2));
     }
 
-    let before = ALLOCS.load(Relaxed);
+    let before = alloc_count();
     for round in 16..400u64 {
         let base = round * 2;
         let ids = [VarId::new(base), VarId::new(base + 1)];
@@ -410,7 +433,7 @@ fn warm_residual_snapshot_never_allocates() {
         peeler.retire_below(VarId::new(base + 2)).expect("retire");
         unknowns.retire_below(VarId::new(base + 2));
     }
-    let counted = ALLOCS.load(Relaxed) - before;
+    let counted = alloc_count() - before;
     assert_eq!(
         counted, 0,
         "warmed residual snapshot allocated {counted} times"
@@ -419,11 +442,11 @@ fn warm_residual_snapshot_never_allocates() {
 
 fn the_counter_observes_a_real_allocation() {
     let mut bytes: Vec<u8> = Vec::new();
-    let before = ALLOCS.load(Relaxed);
+    let before = alloc_count();
     for i in 0..1_000_000u32 {
         bytes.push(i as u8);
     }
-    let counted = ALLOCS.load(Relaxed) - before;
+    let counted = alloc_count() - before;
     assert_eq!(bytes.len(), 1_000_000);
     assert!(
         counted > 0,
