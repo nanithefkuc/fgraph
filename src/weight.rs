@@ -1,174 +1,217 @@
-//! Edge coefficients, and the seam that keeps the binary case free.
+//! Orthogonal payload domains and edge coefficients.
 //!
-//! A Tanner graph over GF(2) has no per-edge coefficient: a check is the XOR of
-//! its neighbours. Over GF(2^m) every edge carries a field element, reduction
-//! becomes a multiply-accumulate, and peeling a degree-one row needs a field
-//! inverse. Those are different algorithms in the small but the same algorithm in
-//! the large, so the peeler is written once against [`EdgeWeight`].
+//! `fgraph` separates the byte layout of symbols ([`Payload`]) from the
+//! per-edge scalar weight ([`Coefficient`]), then pairs compatible domains
+//! through the sealed [`PeelAction`] trait:
 //!
-//! The trick that makes the abstraction free is that [`Binary`] is a
-//! zero-sized type. Rust gives `Vec<ZST>` a dangling pointer and a capacity of
-//! `usize::MAX`, so a parallel `weights: Vec<Binary>` beside a
-//! `support: Vec<VarId>` costs exactly what the bare support vector costs —
-//! `push`, `swap_remove`, and indexing all compile away. No specialization, no
-//! `const IS_BINARY` branching in the hot loop, no second engine to drift.
+//! - `(Bits, Unit)` — bit-packed GF(2) symbols folded with `fgf::ops::bits::xor_assign`.
+//! - `(Lanes<F>, Unit)` — packed `F` symbols with zero-sized implicit unit
+//!   weights, folded with field subtraction `fgf::ops::sub_assign::<F>`.
+//! - `(Lanes<F>, Weighted<F>)` — packed `F` symbols with non-zero `Elem<F>`
+//!   weights, folded with `fgf::ops::mul_sub::<F>` and peeled with
+//!   `fgf::ops::mul_assign::<F>(value, w.inv())`.
 //!
-//! Field arithmetic is always `fgf`'s. Nothing here implements a field loop.
+//! Invalid pairings such as `(Bits, Weighted<_>)` or mismatched fields fail to
+//! compile. Field arithmetic always comes from `fgf`.
 
-use fgf::field::Elem;
-use fgf::{FieldKernels, Gf8};
+use core::marker::PhantomData;
+use fgf::{Elem, Field, FieldBuffer, FieldElem};
 
-/// One edge's coefficient.
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Packed byte-buffer domain for symbol payloads.
 ///
-/// Implementations are expected to be trivially copyable and, for the binary
-/// case, zero-sized. `Default` exists so support scratch can be grown without a
-/// meaningful value.
-pub trait EdgeWeight: Copy + Eq + Default + core::fmt::Debug + 'static {
-    /// Width in bytes of one packed field element.
+/// Sealed: [`Bits`] selects bit-packed GF(2) bytes; [`Lanes<F>`] selects
+/// packed elements of `F: fgf::FieldBuffer`.
+pub trait Payload: sealed::Sealed + Copy + core::fmt::Debug + 'static {
+    /// Width in bytes of one packed element.
     ///
-    /// A symbol is a packed array of elements, and `fgf`'s kernels panic on a
-    /// partial trailing element. The peeler validates symbol length against this
-    /// once at construction so no caller can reach that panic.
+    /// A symbol length must be a positive multiple of `ELEMENT_BYTES`.
     const ELEMENT_BYTES: usize;
 
-    /// The multiplicative identity — the only coefficient a binary edge has.
-    fn one() -> Self;
-
-    /// True when this coefficient is zero, and so not really an edge at all.
-    fn is_zero(self) -> bool;
-
-    /// `dst += w * src`, over the field.
+    /// Returns whether every element in `buf` is zero.
     ///
     /// # Panics
     ///
-    /// If `dst` and `src` differ in length, or either holds a partial element.
-    /// Callers validate geometry once at their own boundary.
-    fn mul_add(dst: &mut [u8], w: Self, src: &[u8]);
-
-    /// `value *= w⁻¹`, in place.
-    ///
-    /// This is the peel step: a row whose support has collapsed to one variable
-    /// of coefficient `w` determines that variable as `w⁻¹ · rhs`. Ingest
-    /// validation guarantees `w` is non-zero, so the inverse always exists.
-    fn scale_inv(value: &mut [u8], w: Self);
+    /// Panics if `buf.len()` is not a multiple of `ELEMENT_BYTES`.
+    fn is_zero(buf: &[u8]) -> bool;
 }
 
-/// Embed a sparse edge coefficient into the residual solver's field.
-///
-/// Peeling can be binary while the residual solve cannot: Gaussian elimination
-/// needs division, so the dense system is always over a real field. A binary
-/// edge widens to `ONE`; a weighted edge maps only into its own field.
-pub trait ResidualCoeff<F: FieldKernels>: EdgeWeight {
-    /// This coefficient as an element of `F`.
-    fn coefficient(self) -> F::Elem;
-}
+/// Bit-packed GF(2) symbol payload: eight GF(2) elements per byte.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Hash)]
+pub struct Bits;
 
-/// A GF(2) edge: present, with an implicit coefficient of one.
-///
-/// Zero-sized, so carrying a weight per edge costs nothing.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Hash, PartialOrd, Ord)]
-pub struct Binary;
+impl sealed::Sealed for Bits {}
 
-impl EdgeWeight for Binary {
-    /// GF(2) symbols are plain bytes: every length is aligned.
+impl Payload for Bits {
     const ELEMENT_BYTES: usize = 1;
 
+    #[inline]
+    fn is_zero(buf: &[u8]) -> bool {
+        if let Some(bits) = buf.len().checked_mul(8) {
+            fgf::ops::bits::is_zero(buf, bits)
+        } else {
+            buf.iter().all(|&byte| byte == 0)
+        }
+    }
+}
+
+/// Packed byte-lane symbol payload over `F: fgf::FieldBuffer`.
+pub struct Lanes<F: FieldBuffer>(PhantomData<F>);
+
+impl<F: FieldBuffer> Clone for Lanes<F> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F: FieldBuffer> Copy for Lanes<F> {}
+
+impl<F: FieldBuffer> PartialEq for Lanes<F> {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl<F: FieldBuffer> Eq for Lanes<F> {}
+
+impl<F: FieldBuffer> Default for Lanes<F> {
+    #[inline]
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<F: FieldBuffer> core::hash::Hash for Lanes<F> {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, _state: &mut H) {}
+}
+
+impl<F: FieldBuffer> core::fmt::Debug for Lanes<F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Lanes").field(&F::NAME).finish()
+    }
+}
+
+impl<F: FieldBuffer + 'static> sealed::Sealed for Lanes<F> {}
+
+impl<F: FieldBuffer + 'static> Payload for Lanes<F> {
+    const ELEMENT_BYTES: usize = F::BYTES;
+
+    #[inline]
+    fn is_zero(buf: &[u8]) -> bool {
+        fgf::ops::is_zero::<F>(buf)
+    }
+}
+
+/// Non-zero scalar coefficient attached to a graph edge.
+///
+/// Sealed: [`Unit`] is zero-sized (implicit coefficient 1); [`Weighted<F>`]
+/// stores a validated non-zero [`Elem<F>`] requiring only `F: fgf::Field`.
+pub trait Coefficient: sealed::Sealed + Copy + Eq + Default + core::fmt::Debug + 'static {
+    /// The multiplicative identity.
+    fn one() -> Self;
+
+    /// Returns whether this coefficient is zero.
+    fn is_zero(self) -> bool;
+}
+
+/// Implicit unit edge coefficient (`1`), zero-sized so parallel weight vectors
+/// allocate nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Hash, PartialOrd, Ord)]
+pub struct Unit;
+
+impl sealed::Sealed for Unit {}
+
+impl Coefficient for Unit {
     #[inline]
     fn one() -> Self {
         Self
     }
 
-    /// A binary edge either exists or is absent from the support. There is no
-    /// zero coefficient to represent.
     #[inline]
     fn is_zero(self) -> bool {
         false
     }
-
-    #[inline]
-    fn mul_add(dst: &mut [u8], _w: Self, src: &[u8]) {
-        debug_assert_eq!(dst.len(), src.len(), "mul_add: length mismatch");
-        // Addition in any GF(2^m) is XOR of the packed bytes, so this kernel is
-        // field-independent; `fgf` has no `Gf2`, and `Gf8` is an arbitrary
-        // witness type that selects the same byte-wise routine.
-        fgf::ops::add_assign::<Gf8>(dst, src);
-    }
-
-    /// The inverse of one is one.
-    #[inline]
-    fn scale_inv(_value: &mut [u8], _w: Self) {}
 }
 
-impl<F: FieldKernels> ResidualCoeff<F> for Binary {
-    #[inline]
-    fn coefficient(self) -> F::Elem {
-        F::Elem::ONE
-    }
-}
-/// A non-zero edge coefficient over `F`.
+/// A validated non-zero edge coefficient over any [`fgf::Field`].
 ///
 /// Construction rejects zero, so a stored weighted edge is always invertible
-/// when peeling reaches degree one. `Default` is the multiplicative identity,
-/// which keeps generic scratch growth valid without introducing a zero edge.
-///
-/// A weighted coefficient embeds only into its own field:
-///
-/// ```compile_fail
-/// use fgf::{Gf8, Gf16};
-/// use sgraph::{ResidualCoeff, Weighted};
-///
-/// fn cross_field(_: impl ResidualCoeff<Gf16>) {}
-/// let coefficient = Weighted::<Gf8>::one();
-/// cross_field(coefficient);
-/// ```
-#[derive(Clone, Copy)]
-pub struct Weighted<F: FieldKernels> {
-    value: F::Elem,
+/// when peeling reaches degree one. `Default` yields the multiplicative
+/// identity so generic scratch growth never introduces a zero edge.
+#[repr(transparent)]
+pub struct Weighted<F: Field> {
+    value: Elem<F>,
 }
 
-impl<F: FieldKernels> Weighted<F> {
+impl<F: Field> Weighted<F> {
     /// Construct a non-zero coefficient, or return `None` for zero.
     #[inline]
     #[must_use]
-    pub fn new(value: F::Elem) -> Option<Self> {
+    pub fn new(value: Elem<F>) -> Option<Self> {
         (!value.is_zero()).then_some(Self { value })
     }
 
     /// The underlying field element.
     #[inline]
     #[must_use]
-    pub const fn get(self) -> F::Elem {
+    pub const fn get(self) -> Elem<F> {
         self.value
     }
 }
 
-impl<F: FieldKernels> PartialEq for Weighted<F> {
+impl<F: Field> Clone for Weighted<F> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F: Field> Copy for Weighted<F> {}
+
+impl<F: Field> PartialEq for Weighted<F> {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.value == other.value
     }
 }
 
-impl<F: FieldKernels> Eq for Weighted<F> {}
+impl<F: Field> Eq for Weighted<F> {}
 
-impl<F: FieldKernels> Default for Weighted<F> {
+impl<F: Field> Default for Weighted<F> {
+    #[inline]
     fn default() -> Self {
-        Self::one()
+        Self {
+            value: Elem::<F>::ONE,
+        }
     }
 }
 
-impl<F: FieldKernels> core::fmt::Debug for Weighted<F> {
+impl<F: Field> core::hash::Hash for Weighted<F> {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.value.hash(state);
+    }
+}
+
+impl<F: Field> core::fmt::Debug for Weighted<F> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("Weighted").field(&self.value).finish()
     }
 }
 
-impl<F: FieldKernels + 'static> EdgeWeight for Weighted<F> {
-    const ELEMENT_BYTES: usize = F::BYTES;
+impl<F: Field + 'static> sealed::Sealed for Weighted<F> {}
 
+impl<F: Field + 'static> Coefficient for Weighted<F> {
     #[inline]
     fn one() -> Self {
         Self {
-            value: F::Elem::ONE,
+            value: Elem::<F>::ONE,
         }
     }
 
@@ -176,11 +219,76 @@ impl<F: FieldKernels + 'static> EdgeWeight for Weighted<F> {
     fn is_zero(self) -> bool {
         self.value.is_zero()
     }
+}
+
+/// Sealed pairing between a symbol [`Payload`] and a compatible [`Coefficient`]
+/// for peeling reduction and degree-one scaling.
+///
+/// Invalid pairings fail to compile:
+///
+/// ```compile_fail
+/// use fgf::{FiniteField, binary::{AES, Polynomial}};
+/// use fgraph::weight::{Bits, PeelAction, Weighted};
+///
+/// type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
+/// fn requires_action<P: fgraph::weight::Payload, W: PeelAction<P>>() {}
+/// requires_action::<Bits, Weighted<Gf8>>();
+/// ```
+///
+/// ```compile_fail
+/// use fgf::{FiniteField, binary::{AES, Polynomial, Rijndael16}, extension::Extension};
+/// use fgraph::weight::{Lanes, PeelAction, Weighted};
+///
+/// type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
+/// type Gf16 = FiniteField<2, 16, Extension<Rijndael16, 2>>;
+/// fn requires_action<P: fgraph::weight::Payload, W: PeelAction<P>>() {}
+/// requires_action::<Lanes<Gf8>, Weighted<Gf16>>();
+/// ```
+pub trait PeelAction<P: Payload>: Coefficient {
+    /// Fold a known variable out of a check's right-hand side:
+    /// `dst -= weight * src`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dst` and `src` differ in length or hold a partial element.
+    fn fold_known(dst: &mut [u8], weight: Self, src: &[u8]);
+
+    /// Scale a degree-one check's reduced right-hand side by `weight⁻¹`:
+    /// `value *= weight⁻¹`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` holds a partial element.
+    fn scale_inv(value: &mut [u8], weight: Self);
+}
+
+impl PeelAction<Bits> for Unit {
+    #[inline]
+    fn fold_known(dst: &mut [u8], _weight: Self, src: &[u8]) {
+        debug_assert_eq!(dst.len(), src.len(), "fold_known: length mismatch");
+        fgf::ops::bits::xor_assign(dst, src);
+    }
 
     #[inline]
-    fn mul_add(dst: &mut [u8], weight: Self, src: &[u8]) {
-        debug_assert_eq!(dst.len(), src.len(), "mul_add: length mismatch");
-        fgf::ops::mul_add::<F>(dst, weight.value, src);
+    fn scale_inv(_value: &mut [u8], _weight: Self) {}
+}
+
+impl<F: FieldBuffer + 'static> PeelAction<Lanes<F>> for Unit {
+    #[inline]
+    fn fold_known(dst: &mut [u8], _weight: Self, src: &[u8]) {
+        debug_assert_eq!(dst.len(), src.len(), "fold_known: length mismatch");
+        fgf::ops::sub_assign::<F>(dst, src);
+    }
+
+    #[inline]
+    fn scale_inv(_value: &mut [u8], _weight: Self) {}
+}
+
+impl<F: FieldBuffer + 'static> PeelAction<Lanes<F>> for Weighted<F> {
+    #[inline]
+    fn fold_known(dst: &mut [u8], weight: Self, src: &[u8]) {
+        debug_assert_eq!(dst.len(), src.len(), "fold_known: length mismatch");
+        fgf::ops::mul_sub::<F>(dst, weight.value, src);
     }
 
     #[inline]
@@ -190,150 +298,150 @@ impl<F: FieldKernels + 'static> EdgeWeight for Weighted<F> {
     }
 }
 
-impl<F: FieldKernels + 'static> ResidualCoeff<F> for Weighted<F> {
-    #[inline]
-    fn coefficient(self) -> F::Elem {
-        self.value
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
     use core::mem::size_of;
-    use fgf::{Field, Gf16, gf8, gf16};
+    use fgf::FiniteField;
+    use fgf::binary::{AES, Polynomial, Rijndael16};
+    use fgf::extension::Extension;
+    use fgf::prime::Mersenne31;
+
+    type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
+    type Gf16 = FiniteField<2, 16, Extension<Rijndael16, 2>>;
 
     #[test]
-    fn binary_is_zero_sized() {
-        assert_eq!(size_of::<Binary>(), 0);
-        assert_eq!(size_of::<Option<Binary>>(), 1);
+    fn unit_is_zero_sized() {
+        assert_eq!(size_of::<Unit>(), 0);
+        assert_eq!(size_of::<Option<Unit>>(), 1);
+        assert_eq!(size_of::<Bits>(), 0);
+        assert_eq!(size_of::<Lanes<Gf8>>(), 0);
     }
 
-    /// The claim the whole seam rests on: a parallel weight vector for the binary
-    /// case costs nothing. `Vec<ZST>` never allocates, so its buffer pointer is
-    /// dangling and constant no matter how much is pushed.
     #[test]
-    fn binary_weight_vectors_never_allocate() {
-        let mut v: Vec<Binary> = Vec::new();
+    fn unit_weight_vectors_never_allocate() {
+        let mut v: Vec<Unit> = Vec::new();
         let ptr = v.as_ptr();
         for _ in 0..100_000 {
-            v.push(Binary);
+            v.push(Unit);
         }
         assert_eq!(v.len(), 100_000);
-        assert_eq!(v.capacity(), usize::MAX, "a ZST Vec has unbounded capacity");
-        assert_eq!(v.as_ptr(), ptr, "a ZST Vec never moves its buffer");
-
-        // The operations the peeler performs on the weight vector are no-ops.
+        assert_eq!(v.capacity(), usize::MAX);
+        assert_eq!(v.as_ptr(), ptr);
         v.swap_remove(0);
         assert_eq!(v.len(), 99_999);
         assert_eq!(v.as_ptr(), ptr);
     }
 
     #[test]
-    fn binary_add_is_xor() {
+    fn bits_fold_is_xor_and_is_zero_checks_all_bytes() {
         let mut dst = [0xF0u8, 0x0F, 0xAA, 0x55, 0x01];
         let src = [0x0Fu8, 0xF0, 0xFF, 0x55, 0x80];
-        Binary::mul_add(&mut dst, Binary::one(), &src);
+        <Unit as PeelAction<Bits>>::fold_known(&mut dst, Unit::one(), &src);
         assert_eq!(dst, [0xFF, 0xFF, 0x55, 0x00, 0x81]);
+        assert!(!Bits::is_zero(&dst));
+        let copy = dst;
+        <Unit as PeelAction<Bits>>::fold_known(&mut dst, Unit, &copy);
+        assert!(Bits::is_zero(&dst));
+        <Unit as PeelAction<Bits>>::scale_inv(&mut dst, Unit);
+        assert!(Bits::is_zero(&dst));
     }
 
-    /// Self-inverse under addition is the property peeling relies on when it
-    /// folds a known variable out of a row.
     #[test]
-    fn binary_add_is_self_inverse() {
-        let original: Vec<u8> = (0..77u8).collect();
-        let mut dst = original.clone();
-        let src: Vec<u8> = (0..77u8).map(|b| b.wrapping_mul(7)).collect();
-        Binary::mul_add(&mut dst, Binary, &src);
-        assert_ne!(dst, original);
-        Binary::mul_add(&mut dst, Binary, &src);
-        assert_eq!(dst, original, "adding twice must restore the original");
-    }
-
-    /// A ragged length past the SIMD width, to exercise the kernel tail rather
-    /// than only its vector body.
-    #[test]
-    fn binary_add_handles_a_ragged_tail() {
+    fn bits_fold_handles_ragged_lengths() {
         for len in [0usize, 1, 7, 15, 16, 17, 31, 63, 64, 65, 77, 255] {
             let src: Vec<u8> = (0..len).map(|i| (i as u8) ^ 0x5A).collect();
             let mut dst = vec![0u8; len];
-            Binary::mul_add(&mut dst, Binary, &src);
-            assert_eq!(dst, src, "adding to zero must copy, at len {len}");
+            <Unit as PeelAction<Bits>>::fold_known(&mut dst, Unit, &src);
+            assert_eq!(dst, src, "at len {len}");
         }
     }
 
     #[test]
-    fn binary_scale_inv_is_identity() {
-        let mut value = [1u8, 2, 3, 4];
-        Binary::scale_inv(&mut value, Binary);
-        assert_eq!(value, [1, 2, 3, 4]);
-    }
+    fn weighted_gf16_fold_and_scale_inv_round_trip() {
+        let coeff = Elem::<Gf16>::from_raw(0x1234);
+        let weight = Weighted::<Gf16>::new(coeff).unwrap();
+        assert!(Weighted::<Gf16>::new(Elem::<Gf16>::ZERO).is_none());
+        assert_eq!(weight.get(), coeff);
+        assert_eq!(Weighted::<Gf16>::default(), Weighted::one());
+        assert!(!weight.is_zero());
 
-    #[test]
-    fn binary_is_never_zero() {
-        assert!(!Binary.is_zero());
-        assert!(!Binary::one().is_zero());
-    }
-
-    /// The residual solve is over a real field even when the graph is binary, so
-    /// a binary edge must widen to that field's identity — in any field.
-    #[test]
-    fn binary_widens_to_field_identity() {
-        assert_eq!(
-            <Binary as ResidualCoeff<Gf8>>::coefficient(Binary),
-            gf8::Elem(1)
-        );
-        assert_eq!(
-            <Binary as ResidualCoeff<Gf16>>::coefficient(Binary),
-            gf16::Elem(1)
-        );
-        // And that identity behaves as one under the field's own multiplication.
-        let x = gf8::Elem(0xB7);
-        assert_eq!(
-            x.mul(<Binary as ResidualCoeff<Gf8>>::coefficient(Binary)),
-            x
-        );
-    }
-
-    #[test]
-    fn weighted_rejects_zero_and_embeds_in_its_field() {
-        assert!(Weighted::<Gf8>::new(gf8::Elem::ZERO).is_none());
-        let coefficient = Weighted::<Gf8>::new(gf8::Elem(0xb7)).unwrap();
-        assert_eq!(coefficient.get(), gf8::Elem(0xb7));
-        assert_eq!(
-            <Weighted<Gf8> as ResidualCoeff<Gf8>>::coefficient(coefficient),
-            gf8::Elem(0xb7)
-        );
-        assert_eq!(Weighted::<Gf8>::default(), Weighted::<Gf8>::one());
-    }
-
-    #[test]
-    fn weighted_kernels_cover_elements_vectors_and_tails() {
-        let coefficient = gf16::Elem(0x1234);
-        let weight = Weighted::<Gf16>::new(coefficient).unwrap();
         for len in [Gf16::BYTES, 64, 66] {
             let src: Vec<u8> = (0..len)
-                .map(|index| (index as u8).wrapping_mul(29).wrapping_add(7))
+                .map(|i| (i as u8).wrapping_mul(29).wrapping_add(7))
                 .collect();
-            let mut expected = Vec::with_capacity(len);
-            for encoded in src.chunks_exact(2) {
-                let value = gf16::Elem(u16::from_le_bytes([encoded[0], encoded[1]]));
-                expected.extend_from_slice(&value.mul(coefficient).0.to_le_bytes());
+            let mut rhs = vec![0u8; len];
+            fgf::ops::mul_add::<Gf16>(&mut rhs, coeff, &src);
+            let mut peeled = rhs.clone();
+            <Weighted<Gf16> as PeelAction<Lanes<Gf16>>>::scale_inv(&mut peeled, weight);
+            assert_eq!(peeled, src, "scale_inv mismatch at len {len}");
+
+            <Weighted<Gf16> as PeelAction<Lanes<Gf16>>>::fold_known(&mut rhs, weight, &src);
+            assert!(
+                Lanes::<Gf16>::is_zero(&rhs),
+                "fold must cancel at len {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn odd_characteristic_fold_subtracts_for_unit_and_weighted() {
+        let x0 = Elem::<Mersenne31>::from_raw(7);
+        let x1 = Elem::<Mersenne31>::from_raw(19);
+        let w0 = Weighted::<Mersenne31>::new(Elem::<Mersenne31>::from_raw(3)).unwrap();
+        let w1 = Weighted::<Mersenne31>::new(Elem::<Mersenne31>::from_raw(5)).unwrap();
+
+        // Unit: rhs = x0 + x1; folding x0 yields x1 (NOT x0 + x1 + x0).
+        let x0_bytes = x0.to_raw().to_le_bytes();
+        let x1_bytes = x1.to_raw().to_le_bytes();
+        let mut unit_rhs = [0u8; 4];
+        fgf::ops::add_assign::<Mersenne31>(&mut unit_rhs, &x0_bytes);
+        fgf::ops::add_assign::<Mersenne31>(&mut unit_rhs, &x1_bytes);
+        <Unit as PeelAction<Lanes<Mersenne31>>>::fold_known(&mut unit_rhs, Unit, &x0_bytes);
+        assert_eq!(unit_rhs, x1_bytes);
+        <Unit as PeelAction<Lanes<Mersenne31>>>::fold_known(&mut unit_rhs, Unit, &x1_bytes);
+        assert!(Lanes::<Mersenne31>::is_zero(&unit_rhs));
+
+        // Weighted: rhs = w0*x0 + w1*x1; folding (w0, x0) then scaling by w1^-1 yields x1.
+        let mut rhs = [0u8; 4];
+        fgf::ops::mul_add::<Mersenne31>(&mut rhs, w0.get(), &x0_bytes);
+        fgf::ops::mul_add::<Mersenne31>(&mut rhs, w1.get(), &x1_bytes);
+        <Weighted<Mersenne31> as PeelAction<Lanes<Mersenne31>>>::fold_known(
+            &mut rhs, w0, &x0_bytes,
+        );
+        <Weighted<Mersenne31> as PeelAction<Lanes<Mersenne31>>>::scale_inv(&mut rhs, w1);
+        assert_eq!(rhs, x1_bytes);
+    }
+
+    #[test]
+    #[allow(clippy::clone_on_copy)]
+    fn unit_is_never_zero_and_lanes_traits_work() {
+        assert!(!Unit.is_zero());
+        let a = Lanes::<Gf8>::default();
+        let b = a.clone();
+        assert_eq!(a, b);
+        assert!(!alloc::format!("{a:?}").is_empty());
+        let w = Weighted::<Gf8>::new(Elem::<Gf8>::from_raw(1)).unwrap();
+        assert_eq!(w.clone(), Weighted::one());
+        assert!(!alloc::format!("{w:?}").is_empty());
+        let mut h1 = DummyHash(0);
+        let mut h2 = DummyHash(0);
+        core::hash::Hash::hash(&a, &mut h1);
+        core::hash::Hash::hash(&w, &mut h2);
+        assert_eq!(h1.0, 0);
+    }
+
+    struct DummyHash(u64);
+    impl core::hash::Hasher for DummyHash {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = self.0.wrapping_mul(31).wrapping_add(u64::from(b));
             }
-
-            let mut actual = vec![0u8; len];
-            Weighted::<Gf16>::mul_add(&mut actual, weight, &src);
-            assert_eq!(actual, expected, "multiply-add mismatch at len {len}");
-            Weighted::<Gf16>::scale_inv(&mut actual, weight);
-            assert_eq!(actual, src, "inverse scaling mismatch at len {len}");
-
-            let mut identity = vec![0u8; len];
-            Weighted::<Gf16>::mul_add(&mut identity, Weighted::one(), &src);
-            assert_eq!(identity, src, "identity mismatch at len {len}");
-            Weighted::<Gf16>::mul_add(&mut identity, Weighted::one(), &src);
-            assert!(identity.iter().all(|byte| *byte == 0));
         }
     }
 }

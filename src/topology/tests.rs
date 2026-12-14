@@ -1,0 +1,342 @@
+use super::*;
+use crate::degree::Constant;
+use crate::error::GraphError;
+use crate::generate::{ExplicitMatrix, NeighborBuf, NeighborGen, Uniform, WeightedUniform};
+use crate::id::{CheckId, EdgeId, VarId};
+use crate::weight::{Unit, Weighted};
+use alloc::vec;
+use alloc::vec::Vec;
+use fgf::binary::{AES, FanPaar4, Polynomial};
+use fgf::extension::{Extension, QuadMersenne31};
+use fgf::prime::Mersenne31;
+use fgf::{Elem, FiniteField};
+
+type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
+type Gf4FieldOnly = FiniteField<2, 4, Extension<FanPaar4, 2>>;
+
+#[test]
+fn tanner_graph_from_csr_sorts_rows_and_builds_inverse_csr() {
+    // Unsorted check rows: check 0 = {3, 1, 0}, check 1 = {2, 1}.
+    let g = TannerGraph::from_csr(4, &[0, 3, 5], &[3, 1, 0, 2, 1]).unwrap();
+    assert_eq!(g.variable_count(), 4);
+    assert_eq!(g.check_count(), 2);
+    assert_eq!(g.edge_count(), 5);
+    assert_eq!(g.max_check_degree(), 3);
+    assert_eq!(g.max_variable_degree(), 2);
+
+    assert_eq!(g.check_neighbors(0), Some(&[0, 1, 3][..]));
+    assert_eq!(g.check_neighbors(1), Some(&[1, 2][..]));
+    assert_eq!(g.check_neighbors(2), None);
+    assert_eq!(g.check_edge_range(0), Some(0..3));
+    assert_eq!(g.check_edge_range(1), Some(3..5));
+    assert_eq!(g.check_edge_range(2), None);
+
+    // Variable 1 appears at edge 1 (check 0) and edge 3 (check 1).
+    assert_eq!(g.variable_edges(0), Some(&[EdgeId(0)][..]));
+    assert_eq!(g.variable_edges(1), Some(&[EdgeId(1), EdgeId(3)][..]));
+    assert_eq!(g.variable_edges(2), Some(&[EdgeId(4)][..]));
+    assert_eq!(g.variable_edges(3), Some(&[EdgeId(2)][..]));
+    assert_eq!(g.variable_edges(4), None);
+
+    for e in 0..5u32 {
+        let edge = EdgeId(e);
+        let var = g.edge_variable(edge).unwrap();
+        let check = g.edge_check(edge).unwrap();
+        assert!(g.check_neighbors(check).unwrap().contains(&var));
+        assert!(g.variable_edges(var).unwrap().contains(&edge));
+    }
+    assert_eq!(g.edge_variable(EdgeId(5)), None);
+    assert_eq!(g.edge_check(EdgeId(5)), None);
+}
+
+#[test]
+fn tanner_graph_from_csr_rejects_malformed_inputs() {
+    assert_eq!(
+        TannerGraph::from_csr(4, &[], &[]),
+        Err(GraphError::CsrOffsetsEmpty)
+    );
+    assert_eq!(
+        TannerGraph::from_csr(4, &[0, 2, 1], &[0, 1]),
+        Err(GraphError::CsrOffsetsNotMonotone {
+            row: 2,
+            previous: 2,
+            current: 1,
+        })
+    );
+    assert_eq!(
+        TannerGraph::from_csr(4, &[0, 3], &[0, 1]),
+        Err(GraphError::CsrRowRangePastEnd {
+            row: 0,
+            end: 3,
+            len: 2,
+        })
+    );
+    assert_eq!(
+        TannerGraph::from_csr(4, &[0, 0], &[]),
+        Err(GraphError::EmptySupport)
+    );
+    assert_eq!(
+        TannerGraph::from_csr(4, &[0, 2], &[0, 4]),
+        Err(GraphError::CsrColumnOutOfRange {
+            row: 0,
+            column: 4,
+            columns: 4,
+        })
+    );
+    assert_eq!(
+        TannerGraph::from_csr(4, &[0, 2], &[2, 2]),
+        Err(GraphError::DuplicateVariable { var: 2 })
+    );
+}
+
+#[test]
+fn tanner_graph_hard_scalar_and_packed_syndromes() {
+    // Hamming (7,4) parity-check matrix.
+    let matrix = ExplicitMatrix::new(
+        vec![0, 4, 8, 12],
+        vec![0, 2, 4, 6, 1, 2, 5, 6, 3, 4, 5, 6],
+        7,
+    )
+    .unwrap();
+    let g = TannerGraph::from_explicit(&matrix).unwrap();
+
+    // Codeword: [1, 1, 1, 0, 0, 0, 0] satisfies all 3 checks.
+    let cw = [1u8, 1, 1, 0, 0, 0, 0];
+    assert!(g.is_codeword_hard(&cw));
+    let mut syn = [9u8; 3];
+    g.syndrome_hard(&cw, &mut syn);
+    assert_eq!(syn, [0, 0, 0]);
+
+    // Flip bit 6 (appears in all 3 checks).
+    let mut bad = cw;
+    bad[6] ^= 1;
+    assert!(!g.is_codeword_hard(&bad));
+    g.syndrome_hard(&bad, &mut syn);
+    assert_eq!(syn, [1, 1, 1]);
+
+    // Packed bit symbols.
+    const SYM_LEN: usize = 8;
+    let symbols: Vec<u8> = (0..7 * SYM_LEN)
+        .map(|i| (i as u8).wrapping_mul(13))
+        .collect();
+    let mut all_bits = vec![0u8; 3 * SYM_LEN];
+    g.eval_all_bits(&symbols, SYM_LEN, &mut all_bits);
+    for c in 0..3u32 {
+        let mut single = vec![0u8; SYM_LEN];
+        g.eval_check_bits(c, &symbols, SYM_LEN, &mut single);
+        assert_eq!(
+            &single[..],
+            &all_bits[c as usize * SYM_LEN..(c as usize + 1) * SYM_LEN]
+        );
+        let mut expected = [0u8; SYM_LEN];
+        for &v in g.check_neighbors(c).unwrap() {
+            for (dst, &src) in expected
+                .iter_mut()
+                .zip(&symbols[v as usize * SYM_LEN..(v as usize + 1) * SYM_LEN])
+            {
+                *dst ^= src;
+            }
+        }
+        assert_eq!(&single[..], &expected[..]);
+    }
+
+    // Odd-characteristic unit scalar & packed lanes over Mersenne31.
+    let vals: Vec<Elem<Mersenne31>> = (1..=7u32).map(Elem::<Mersenne31>::from_raw).collect();
+    let mut scalar_syn = vec![Elem::<Mersenne31>::ZERO; 3];
+    g.syndrome_scalar(&vals, &mut scalar_syn);
+    assert!(!g.is_codeword_scalar(&vals));
+    assert_eq!(scalar_syn[0], g.eval_check_scalar(0, &vals));
+    assert_eq!(scalar_syn[0], Elem::<Mersenne31>::from_raw(1 + 3 + 5 + 7));
+
+    let mut lane_slab = Vec::with_capacity(7 * 4);
+    for v in &vals {
+        lane_slab.extend_from_slice(&v.to_raw().to_le_bytes());
+    }
+    let mut all_lanes = vec![0u8; 3 * 4];
+    g.eval_all_lanes::<Mersenne31>(&lane_slab, 4, &mut all_lanes);
+    for c in 0..3u32 {
+        let mut single = [0u8; 4];
+        g.eval_check_lanes::<Mersenne31>(c, &lane_slab, 4, &mut single);
+        assert_eq!(single, scalar_syn[c as usize].to_raw().to_le_bytes());
+        assert_eq!(
+            &single[..],
+            &all_lanes[c as usize * 4..(c as usize + 1) * 4]
+        );
+    }
+}
+
+#[test]
+fn weighted_tanner_graph_aligns_weights_and_supports_non_buffer_fields() {
+    let w = |v: u32| Weighted::<Mersenne31>::new(Elem::<Mersenne31>::from_raw(v)).unwrap();
+    // Row 0 unsorted: (2, w=7), (0, w=3). After sort: (0, w=3), (2, w=7).
+    let wg = WeightedTannerGraph::<Mersenne31>::from_csr(
+        3,
+        &[0, 2, 4],
+        &[2, 0, 1, 2],
+        &[w(7), w(3), w(5), w(11)],
+    )
+    .unwrap();
+    assert_eq!(wg.variable_count(), 3);
+    assert_eq!(wg.check_count(), 2);
+    assert_eq!(wg.edge_count(), 4);
+    assert_eq!(wg.max_check_degree(), 2);
+    assert_eq!(wg.max_variable_degree(), 2);
+    assert_eq!(wg.topology().check_neighbors(0), Some(&[0, 2][..]));
+    assert_eq!(wg.check_weights(0), Some(&[w(3), w(7)][..]));
+    assert_eq!(wg.edge_weight(EdgeId(0)), Some(w(3)));
+    assert_eq!(
+        wg.edge_coefficient(EdgeId(1)),
+        Some(Elem::<Mersenne31>::from_raw(7))
+    );
+    assert_eq!(wg.weights().len(), 4);
+
+    // Scalar and packed-lane evaluation must agree.
+    let vals = [
+        Elem::<Mersenne31>::from_raw(2),
+        Elem::<Mersenne31>::from_raw(4),
+        Elem::<Mersenne31>::from_raw(6),
+    ];
+    let mut syn = [Elem::<Mersenne31>::ZERO; 2];
+    wg.syndrome_scalar(&vals, &mut syn);
+    assert_eq!(syn[0], Elem::<Mersenne31>::from_raw(3 * 2 + 7 * 6));
+    assert_eq!(syn[1], Elem::<Mersenne31>::from_raw(5 * 4 + 11 * 6));
+    assert_eq!(syn[0], wg.eval_check_scalar(0, &vals));
+    assert!(!wg.is_codeword_scalar(&vals));
+
+    let mut slab = Vec::new();
+    for v in vals {
+        slab.extend_from_slice(&v.to_raw().to_le_bytes());
+    }
+    let mut out = vec![0u8; 8];
+    wg.eval_all_lanes(&slab, 4, &mut out);
+    let mut c0 = [0u8; 4];
+    wg.eval_check_lanes(0, &slab, 4, &mut c0);
+    assert_eq!(c0, syn[0].to_raw().to_le_bytes());
+    assert_eq!(&out[..4], &c0[..]);
+    assert_eq!(&out[4..], &syn[1].to_raw().to_le_bytes());
+
+    // Field-only (FanPaar4 / QuadMersenne31) weighted graph from generator (no FieldBuffer needed).
+    let gen_fp4 =
+        WeightedUniform::<Gf4FieldOnly, _>::new(8, Constant::new(2).unwrap(), 0x3333, 0x4444)
+            .unwrap();
+    let fp4_graph = WeightedTannerGraph::from_generator(&gen_fp4, 8, 4).unwrap();
+    assert_eq!(fp4_graph.edge_count(), 8);
+
+    let gen_qm =
+        WeightedUniform::<QuadMersenne31, _>::new(12, Constant::new(3).unwrap(), 0x1111, 0x2222)
+            .unwrap();
+    let qg = WeightedTannerGraph::from_generator(&gen_qm, 12, 6).unwrap();
+    assert_eq!(qg.edge_count(), 18);
+    let zero_vals = vec![Elem::<QuadMersenne31>::ZERO; 12];
+    assert!(qg.is_codeword_scalar(&zero_vals));
+    let topo = qg.into_topology();
+    assert_eq!(topo.edge_count(), 18);
+}
+
+#[test]
+fn tanner_graph_validates_external_generator_and_supports_rebuild() {
+    struct BadExternal;
+    impl NeighborGen for BadExternal {
+        type Weight = Unit;
+        fn neighbors(&self, _id: CheckId, out: &mut NeighborBuf<Unit>) -> Result<(), GraphError> {
+            out.clear();
+            out.push(VarId::new(1), Unit);
+            out.push(VarId::new(1), Unit);
+            Ok(())
+        }
+        fn max_degree(&self) -> u32 {
+            2
+        }
+    }
+
+    assert_eq!(
+        TannerGraph::from_generator(&BadExternal, 4, 1),
+        Err(GraphError::DuplicateVariable { var: 1 })
+    );
+
+    let g1 = Uniform::new(8, Constant::new(2).unwrap(), 1).unwrap();
+    let g2 = Uniform::new(10, Constant::new(3).unwrap(), 2).unwrap();
+    let mut scratch = BuildScratch::new(3);
+    let mut graph = TannerGraph::from_generator_with_scratch(&g1, 8, 4, &mut scratch).unwrap();
+    assert_eq!(graph.edge_count(), 8);
+    graph
+        .rebuild_from_generator(&g2, 10, 5, &mut scratch)
+        .unwrap();
+    assert_eq!(graph.edge_count(), 15);
+
+    let wg1 = WeightedUniform::<Gf8, _>::new(8, Constant::new(2).unwrap(), 1, 2).unwrap();
+    let wg2 = WeightedUniform::<Gf8, _>::new(10, Constant::new(3).unwrap(), 3, 4).unwrap();
+    let mut wscratch = BuildScratch::<Weighted<Gf8>>::default();
+    let mut wgraph =
+        WeightedTannerGraph::from_generator_with_scratch(&wg1, 8, 4, &mut wscratch).unwrap();
+    assert_eq!(wgraph.edge_count(), 8);
+    wgraph
+        .rebuild_from_generator(&wg2, 10, 5, &mut wscratch)
+        .unwrap();
+    assert_eq!(wgraph.edge_count(), 15);
+    assert!(wgraph.edge_coefficient(EdgeId(0)).unwrap() != Elem::<Gf8>::ZERO);
+
+    // Weighted CSR validation error paths.
+    let w = |v: u8| Weighted::<Gf8>::new(Elem::<Gf8>::from_raw(v)).unwrap();
+    assert_eq!(
+        WeightedTannerGraph::<Gf8>::from_csr(4, &[0, 2], &[0, 1], &[w(1)]),
+        Err(GraphError::EdgeLengthMismatch {
+            support: 2,
+            weights: 1,
+        })
+    );
+    assert_eq!(
+        WeightedTannerGraph::<Gf8>::from_csr(4, &[], &[], &[]),
+        Err(GraphError::CsrOffsetsEmpty)
+    );
+    assert_eq!(
+        WeightedTannerGraph::<Gf8>::from_csr(4, &[0, 2, 1], &[0, 1], &[w(1), w(2)]),
+        Err(GraphError::CsrOffsetsNotMonotone {
+            row: 2,
+            previous: 2,
+            current: 1,
+        })
+    );
+    assert_eq!(
+        WeightedTannerGraph::<Gf8>::from_csr(4, &[0, 3], &[0, 1], &[w(1), w(2)]),
+        Err(GraphError::CsrRowRangePastEnd {
+            row: 0,
+            end: 3,
+            len: 2,
+        })
+    );
+    assert_eq!(
+        WeightedTannerGraph::<Gf8>::from_csr(4, &[0, 0], &[], &[]),
+        Err(GraphError::EmptySupport)
+    );
+    assert_eq!(
+        WeightedTannerGraph::<Gf8>::from_csr(4, &[0, 2], &[0, 4], &[w(1), w(2)]),
+        Err(GraphError::CsrColumnOutOfRange {
+            row: 0,
+            column: 4,
+            columns: 4,
+        })
+    );
+    assert_eq!(
+        WeightedTannerGraph::<Gf8>::from_csr(4, &[0, 2], &[2, 2], &[w(1), w(2)]),
+        Err(GraphError::DuplicateVariable { var: 2 })
+    );
+
+    // Generator out-of-range variable & u32 geometry overflow.
+    assert_eq!(
+        TannerGraph::from_generator(&g1, 2, 1),
+        Err(GraphError::CsrColumnOutOfRange {
+            row: 0,
+            column: 3,
+            columns: 2,
+        })
+    );
+    assert!(matches!(
+        TannerGraph::from_generator(&g1, u64::MAX, 1),
+        Err(GraphError::GeometryOverflow { .. })
+    ));
+    assert!(matches!(
+        TannerGraph::from_generator(&g1, 8, u64::MAX),
+        Err(GraphError::GeometryOverflow { .. })
+    ));
+}

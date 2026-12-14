@@ -1,16 +1,12 @@
-//! Crate error types.
+//! Crate error type.
 //!
-//! Fallibility lives at the public boundary. `fgf`'s kernels panic on geometry
-//! violations, so every value this crate hands them is validated first; internal
-//! call sites carry `debug_assert`s rather than repeated checks.
-//!
-//! Variants are added when something constructs them. An unconstructed variant
-//! is a placeholder, and placeholders outlive their intent.
+//! Fallibility lives at construction and ingestion boundaries. Rejection never
+//! mutates the structure that rejected it.
 
-/// Graph construction and mutation failed.
+/// Graph construction, generation, or streaming peeling failed.
 ///
-/// Every variant carries the offending value and, where there is one, the limit
-/// it violated. Rejection never mutates the structure that rejected it.
+/// Every variant carries the offending value and, where applicable, the limit
+/// it violated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GraphError {
@@ -43,11 +39,9 @@ pub enum GraphError {
         /// The rejected index.
         index: u64,
     },
-    /// An edge-weight implementation reported a zero packed-element width.
-    ZeroElementBytes,
     /// A symbol length of zero has no valid interpretation.
     ZeroSymbolLen,
-    /// A symbol does not have the decoder's configured byte length.
+    /// A symbol does not have the peeler's configured byte length.
     SymbolLengthMismatch {
         /// Configured symbol length.
         expected: usize,
@@ -68,9 +62,15 @@ pub enum GraphError {
         /// Current retirement floor.
         floor: u64,
     },
-    /// A check was explicitly retired and cannot be inserted again.
+    /// A check was explicitly retired and cannot be inserted or retired again.
     CheckRetired {
         /// Retired check identifier.
+        check: u64,
+    },
+    /// A check row's support collapsed to empty with a non-zero reduced
+    /// right-hand side (`0 = b != 0`).
+    InconsistentCheck {
+        /// Inconsistent check identifier.
         check: u64,
     },
     /// Fewer distinct offsets are available than were requested.
@@ -81,9 +81,6 @@ pub enum GraphError {
         requested: usize,
     },
     /// A degree distribution that can only ever produce zero edges.
-    ///
-    /// A check with no support constrains nothing, so this is a configuration
-    /// bug rather than a degenerate but valid graph.
     ZeroDegree,
     /// The distribution can ask for more distinct variables than the domain has.
     DegreeExceedsDomain {
@@ -109,28 +106,20 @@ pub enum GraphError {
         span: u32,
     },
     /// An edge set's support and weight lists disagree in length.
-    ///
-    /// They are parallel arrays; one weight belongs to each variable.
     EdgeLengthMismatch {
         /// Number of variables supplied.
         support: usize,
         /// Number of weights supplied.
         weights: usize,
     },
-    /// An edge set with no support at all.
+    /// An edge set or CSR row with no support at all.
     EmptySupport,
-    /// A variable occurs more than once in one edge set.
-    ///
-    /// Duplicates would accumulate silently during reduction and corrupt the
-    /// residual invariant.
+    /// A variable occurs more than once in one edge set or CSR row.
     DuplicateVariable {
         /// The repeated variable index.
         var: u64,
     },
     /// An edge carries a zero coefficient.
-    ///
-    /// A zero-weight edge is not an edge; left in place it would make a
-    /// degree-one row unsolvable while still looking peelable.
     ZeroWeight {
         /// Variable index of the offending edge.
         var: u64,
@@ -138,14 +127,8 @@ pub enum GraphError {
     /// A distribution was asked to cover zero symbols.
     ZeroSymbolCount,
     /// The robust-soliton `c` parameter was zero.
-    ///
-    /// `c` scales the spike position; at zero there is no spike and the
-    /// construction degenerates.
     ZeroSolitonC,
     /// The robust-soliton failure probability was outside `(0, 1)`.
-    ///
-    /// The parameter is a Q32 fraction, so the representable open interval is
-    /// `1..=u32::MAX`.
     SolitonDeltaOutOfRange {
         /// The rejected Q32 failure probability.
         delta_q32: u32,
@@ -153,9 +136,6 @@ pub enum GraphError {
     /// A cumulative distribution table had no entries.
     EmptyCumulative,
     /// A cumulative distribution table decreased.
-    ///
-    /// Sampling searches the table, so a non-monotone entry would silently make
-    /// a degree unreachable rather than fail.
     CumulativeNotMonotone {
         /// Index of the offending entry.
         index: usize,
@@ -169,18 +149,7 @@ pub enum GraphError {
         /// Index at which the accumulation overflowed.
         index: usize,
     },
-    /// An RFC 5053 symbol count fell outside the normative range.
-    Rfc5053SymbolCountOutOfRange {
-        /// The rejected source-block symbol count.
-        k: u32,
-        /// Smallest count the specification allows.
-        min: u32,
-        /// Largest count the specification allows.
-        max: u32,
-    },
     /// A CSR parity-check matrix had no row offsets at all.
-    ///
-    /// The offsets array holds `rows + 1` entries, so it is never empty.
     CsrOffsetsEmpty,
     /// CSR row offsets decreased.
     CsrOffsetsNotMonotone {
@@ -216,12 +185,23 @@ pub enum GraphError {
         /// Number of check rows the generator holds.
         rows: u64,
     },
+    /// A static graph or residual system geometry exceeded `u32` or `usize`
+    /// index capacity.
+    GeometryOverflow {
+        /// Row / check / node count.
+        rows: u64,
+        /// Column / edge count.
+        cols: u64,
+    },
+    /// A stalled residual row references a variable absent from the supplied
+    /// unknown column set.
+    UnknownVariable {
+        /// Variable absent from the unknown column set.
+        var: u64,
+    },
 }
 
 impl core::fmt::Display for GraphError {
-    // One flat arm per variant. Splitting it into per-concern helpers would cost
-    // the compiler's exhaustiveness check, which is the only thing guaranteeing a
-    // new variant gets a message.
     #[allow(clippy::too_many_lines)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -239,9 +219,6 @@ impl core::fmt::Display for GraphError {
             Self::IndexNotRepresentable { index } => {
                 write!(f, "index {index} does not fit this platform's usize")
             }
-            Self::ZeroElementBytes => {
-                write!(f, "edge weight has a zero packed-element width")
-            }
             Self::ZeroSymbolLen => write!(f, "symbol length must be non-zero"),
             Self::SymbolLengthMismatch { expected, actual } => {
                 write!(f, "symbol has length {actual}, expected {expected}")
@@ -253,21 +230,20 @@ impl core::fmt::Display for GraphError {
                 f,
                 "symbol length {length} is not divisible by element width {element_bytes}"
             ),
-            Self::HorizonRegressed { horizon, floor } => {
-                write!(
-                    f,
-                    "retirement horizon {horizon} is below current floor {floor}"
-                )
-            }
+            Self::HorizonRegressed { horizon, floor } => write!(
+                f,
+                "retirement horizon {horizon} is below current floor {floor}"
+            ),
             Self::CheckRetired { check } => {
                 write!(f, "check {check} was explicitly retired")
             }
-            Self::SampleSpanTooSmall { span, requested } => {
-                write!(
-                    f,
-                    "cannot draw {requested} distinct offsets from span {span}"
-                )
+            Self::InconsistentCheck { check } => {
+                write!(f, "check {check} reduced to 0 = nonzero")
             }
+            Self::SampleSpanTooSmall { span, requested } => write!(
+                f,
+                "cannot draw {requested} distinct offsets from span {span}"
+            ),
             Self::ZeroDegree => {
                 write!(f, "degree distribution can only produce zero edges")
             }
@@ -309,9 +285,6 @@ impl core::fmt::Display for GraphError {
             Self::CumulativeOverflow { index } => {
                 write!(f, "cumulative weights overflow u64 at index {index}")
             }
-            Self::Rfc5053SymbolCountOutOfRange { k, min, max } => {
-                write!(f, "RFC 5053 symbol count {k} is outside {min}..={max}")
-            }
             Self::CsrOffsetsEmpty => write!(f, "CSR row offsets are empty"),
             Self::CsrOffsetsNotMonotone {
                 row,
@@ -336,6 +309,12 @@ impl core::fmt::Display for GraphError {
             Self::CheckOutOfRange { check, rows } => {
                 write!(f, "check {check} is outside a matrix of {rows} rows")
             }
+            Self::GeometryOverflow { rows, cols } => {
+                write!(f, "graph geometry {rows}x{cols} exceeds index capacity")
+            }
+            Self::UnknownVariable { var } => {
+                write!(f, "residual row references variable {var} outside columns")
+            }
         }
     }
 }
@@ -343,115 +322,90 @@ impl core::fmt::Display for GraphError {
 #[cfg(feature = "std")]
 impl ::std::error::Error for GraphError {}
 
-/// Residual-system assembly or elimination failed.
-///
-/// Validation completes before solver outcome metadata or graph state is
-/// published.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SolveError {
-    /// Residual columns were not strictly increasing.
-    ColumnsNotStrictlyIncreasing {
-        /// Column immediately before the rejected one.
-        previous: u64,
-        /// Rejected column.
-        current: u64,
-    },
-    /// A row mentioned a variable absent from the explicit column set.
-    UnknownTerm {
-        /// Variable absent from the column set.
-        var: u64,
-    },
-    /// A row's right-hand side differs from the first row's symbol length.
-    RhsLengthMismatch {
-        /// Established symbol length.
-        expected: usize,
-        /// Rejected row length.
-        actual: usize,
-    },
-    /// A packed right-hand side ends with a partial field element.
-    RhsAlignment {
-        /// Rejected right-hand-side length.
-        length: usize,
-        /// Stable width of one field element.
-        element_bytes: usize,
-    },
-    /// A residual symbol has zero bytes.
-    ZeroSymbolLen,
-    /// Matrix scratch geometry overflowed `usize`.
-    GeometryOverflow {
-        /// Number of equations.
-        rows: usize,
-        /// Number of unknown columns.
-        columns: usize,
-        /// Packed right-hand-side length.
-        symbol_len: usize,
-        /// In-memory width of one coefficient.
-        coefficient_bytes: usize,
-    },
-    /// Elimination produced `0 = nonzero`.
-    InconsistentSystem,
-    /// Teaching a solved value to the sparse graph failed.
-    Graph(GraphError),
-}
+#[cfg(test)]
+mod tests {
+    use super::GraphError;
+    use alloc::format;
 
-impl core::fmt::Display for SolveError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::ColumnsNotStrictlyIncreasing { previous, current } => write!(
-                f,
-                "residual columns are not strictly increasing at {previous}, {current}"
-            ),
-            Self::UnknownTerm { var } => {
-                write!(
-                    f,
-                    "residual row mentions variable {var} outside its columns"
-                )
-            }
-            Self::RhsLengthMismatch { expected, actual } => {
-                write!(f, "residual RHS has length {actual}, expected {expected}")
-            }
-            Self::RhsAlignment {
-                length,
-                element_bytes,
-            } => write!(
-                f,
-                "residual RHS length {length} is not divisible by field width {element_bytes}"
-            ),
-            Self::ZeroSymbolLen => write!(f, "residual symbol length must be non-zero"),
-            Self::GeometryOverflow {
-                rows,
-                columns,
-                symbol_len,
-                coefficient_bytes,
-            } => write!(
-                f,
-                "residual geometry {rows}x{columns}, symbol length {symbol_len}, coefficient width {coefficient_bytes} overflows usize"
-            ),
-            Self::InconsistentSystem => write!(f, "residual system is inconsistent"),
-            Self::Graph(error) => write!(f, "residual recovery could not update graph: {error}"),
-        }
-    }
-}
-
-impl From<GraphError> for SolveError {
-    fn from(error: GraphError) -> Self {
-        Self::Graph(error)
-    }
-}
-
-#[cfg(feature = "std")]
-impl ::std::error::Error for SolveError {
-    fn source(&self) -> Option<&(dyn ::std::error::Error + 'static)> {
-        match self {
-            Self::Graph(error) => Some(error),
-            Self::ColumnsNotStrictlyIncreasing { .. }
-            | Self::UnknownTerm { .. }
-            | Self::RhsLengthMismatch { .. }
-            | Self::RhsAlignment { .. }
-            | Self::ZeroSymbolLen
-            | Self::GeometryOverflow { .. }
-            | Self::InconsistentSystem => None,
+    #[test]
+    fn every_graph_error_formats_non_empty_display() {
+        let cases = [
+            GraphError::IndexRetired { index: 1, floor: 2 },
+            GraphError::LiveSpanExceeded {
+                index: 10,
+                required: 11,
+                limit: 8,
+            },
+            GraphError::IndexNotRepresentable { index: u64::MAX },
+            GraphError::ZeroSymbolLen,
+            GraphError::SymbolLengthMismatch {
+                expected: 8,
+                actual: 4,
+            },
+            GraphError::SymbolAlignment {
+                length: 6,
+                element_bytes: 4,
+            },
+            GraphError::HorizonRegressed {
+                horizon: 1,
+                floor: 3,
+            },
+            GraphError::CheckRetired { check: 7 },
+            GraphError::InconsistentCheck { check: 9 },
+            GraphError::SampleSpanTooSmall {
+                span: 2,
+                requested: 5,
+            },
+            GraphError::ZeroDegree,
+            GraphError::DegreeExceedsDomain {
+                degree: 5,
+                domain: 3,
+            },
+            GraphError::EmptyDomain,
+            GraphError::DomainTooLarge { domain: 10, max: 8 },
+            GraphError::DomainOverflow {
+                base: u64::MAX,
+                span: 2,
+            },
+            GraphError::EdgeLengthMismatch {
+                support: 3,
+                weights: 2,
+            },
+            GraphError::EmptySupport,
+            GraphError::DuplicateVariable { var: 4 },
+            GraphError::ZeroWeight { var: 5 },
+            GraphError::ZeroSymbolCount,
+            GraphError::ZeroSolitonC,
+            GraphError::SolitonDeltaOutOfRange { delta_q32: 0 },
+            GraphError::EmptyCumulative,
+            GraphError::CumulativeNotMonotone {
+                index: 1,
+                previous: 5,
+                current: 2,
+            },
+            GraphError::CumulativeOverflow { index: 2 },
+            GraphError::CsrOffsetsEmpty,
+            GraphError::CsrOffsetsNotMonotone {
+                row: 1,
+                previous: 4,
+                current: 2,
+            },
+            GraphError::CsrRowRangePastEnd {
+                row: 0,
+                end: 5,
+                len: 3,
+            },
+            GraphError::CsrColumnOutOfRange {
+                row: 0,
+                column: 7,
+                columns: 4,
+            },
+            GraphError::CheckOutOfRange { check: 3, rows: 3 },
+            GraphError::GeometryOverflow { rows: 1, cols: 2 },
+            GraphError::UnknownVariable { var: 9 },
+        ];
+        for err in &cases {
+            assert!(!format!("{err}").is_empty());
         }
     }
 }

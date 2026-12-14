@@ -1,6 +1,7 @@
 //! Reusable symbol and adjacency storage for the peeling hot path.
 
-use crate::{CheckId, EdgeWeight, VarId};
+use crate::id::{CheckId, VarId};
+use crate::weight::Coefficient;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
@@ -10,9 +11,9 @@ const MAX_DEFAULT_POOL_ENTRIES: usize = 256;
 
 /// Peeler storage bounds and recycling policy.
 ///
-/// The two live spans bound dense index storage. Pool capacity is an entry count,
-/// not a graph geometry; when left automatic it targets roughly 256 KiB of symbol
-/// buffers, clamped to 8–256 entries.
+/// The two live spans bound dense index storage. Pool capacity is an entry
+/// count; when left automatic it targets roughly 256 KiB of symbol buffers,
+/// clamped to 8–256 entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolConfig {
     max_variable_span: NonZeroUsize,
@@ -74,7 +75,7 @@ pub(super) struct Pool<W> {
     checks: Vec<Vec<CheckId>>,
 }
 
-impl<W: EdgeWeight> Pool<W> {
+impl<W: Coefficient> Pool<W> {
     pub(super) fn new(cap: usize) -> Self {
         Self {
             cap,

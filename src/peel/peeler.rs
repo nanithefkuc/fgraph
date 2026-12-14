@@ -1,12 +1,15 @@
-//! Peeling engine over a shrinking residual graph.
+//! Online streaming peeling engine over a shrinking residual graph.
 
 use super::graph::{CheckRow, RowSlot, StalledRow};
 use super::pool::{Pool, PoolConfig};
 use crate::error::GraphError;
+use crate::generate::{NeighborBuf, NeighborGen};
+use crate::id::{CheckId, VarId};
 use crate::index::{Lookup, Ring};
-use crate::neighbors::{Edges, NeighborBuf, NeighborGen};
-use crate::{CheckId, EdgeWeight, VarId};
+use crate::topology::Edges;
+use crate::weight::{Payload, PeelAction, Unit};
 use alloc::vec::Vec;
+use core::marker::PhantomData;
 use core::mem;
 
 /// State of one variable at the peeler boundary.
@@ -21,19 +24,17 @@ pub enum VariableState<'a> {
 }
 
 /// A residual sparse graph with iterative degree-one peeling.
+///
+/// Parameterized by the symbol [`Payload`] (`Bits` or `Lanes<F>`) and edge
+/// [`PeelAction`] (`Unit` by default, or `Weighted<F>`).
 #[derive(Debug)]
-pub struct Peeler<W: EdgeWeight> {
+pub struct Peeler<P: Payload, W: PeelAction<P> = Unit> {
     symbol_len: usize,
     known: Ring<Option<Vec<u8>>>,
     known_count: usize,
     rows: Ring<RowSlot<W>>,
     row_count: usize,
-    /// Conservative **lower** bound on `min_var` across every live row.
-    ///
-    /// The invariant is one-sided on purpose: the mark is never above the true
-    /// minimum, so a stale-low mark only costs a wasted scan in
-    /// [`retire_below`](Peeler::retire_below) and can never hide a row that
-    /// must be dropped. `u64::MAX` means no live row has residual support.
+    /// Conservative lower bound on `min_var` across every live row.
     row_min_low_water: u64,
     waiting: Ring<Vec<CheckId>>,
     ripple: Vec<CheckId>,
@@ -41,29 +42,25 @@ pub struct Peeler<W: EdgeWeight> {
     unresolved: usize,
     neighbor_buf: NeighborBuf<W>,
     pool: Pool<W>,
+    payload: PhantomData<P>,
 }
 
-impl<W: EdgeWeight> Peeler<W> {
+impl<P: Payload, W: PeelAction<P>> Peeler<P, W> {
     /// Create an empty peeler with bounded dense index spans.
     ///
     /// # Errors
     ///
     /// * [`GraphError::ZeroSymbolLen`] when `symbol_len == 0`.
-    /// * [`GraphError::ZeroElementBytes`] when `W` violates the edge-weight
-    ///   contract.
-    /// * [`GraphError::SymbolAlignment`] when the symbol ends with a partial
-    ///   packed field element.
+    /// * [`GraphError::SymbolAlignment`] when `symbol_len` is not a multiple of
+    ///   `P::ELEMENT_BYTES`.
     pub fn new(symbol_len: usize, config: PoolConfig) -> Result<Self, GraphError> {
         if symbol_len == 0 {
             return Err(GraphError::ZeroSymbolLen);
         }
-        if W::ELEMENT_BYTES == 0 {
-            return Err(GraphError::ZeroElementBytes);
-        }
-        if !symbol_len.is_multiple_of(W::ELEMENT_BYTES) {
+        if !symbol_len.is_multiple_of(P::ELEMENT_BYTES) {
             return Err(GraphError::SymbolAlignment {
                 length: symbol_len,
-                element_bytes: W::ELEMENT_BYTES,
+                element_bytes: P::ELEMENT_BYTES,
             });
         }
         let pool_capacity = config.resolved_pool_capacity(symbol_len);
@@ -80,6 +77,7 @@ impl<W: EdgeWeight> Peeler<W> {
             unresolved: 0,
             neighbor_buf: NeighborBuf::new(),
             pool: Pool::new(pool_capacity),
+            payload: PhantomData,
         })
     }
 
@@ -151,8 +149,6 @@ impl<W: EdgeWeight> Peeler<W> {
     }
 
     /// Move variables recovered by peeling since the last drain into `out`.
-    ///
-    /// The peeler retains its allocation for reuse.
     pub fn drain_recovered_into(&mut self, out: &mut Vec<VarId>) {
         out.append(&mut self.recovered);
     }
@@ -169,16 +165,16 @@ impl<W: EdgeWeight> Peeler<W> {
     ///
     /// # Errors
     ///
-    /// Returns a geometry, retirement, or live-span [`GraphError`] before graph
-    /// state is changed.
+    /// Returns a geometry, retirement, live-span, or
+    /// [`GraphError::InconsistentCheck`] error.
     pub fn learn(&mut self, var: VarId, value: Vec<u8>) -> Result<(), GraphError> {
         self.validate_symbol(&value)?;
         if self.ensure_variable_slot(var)? {
             self.pool.recycle_symbol(value);
             return Ok(());
         }
-        self.apply_known(var, value);
-        self.drive_peel();
+        self.apply_known(var, value)?;
+        self.drive_peel()?;
         Ok(())
     }
 
@@ -186,55 +182,29 @@ impl<W: EdgeWeight> Peeler<W> {
     ///
     /// # Errors
     ///
-    /// Returns a geometry, retirement, or live-span [`GraphError`] before graph
-    /// state is changed.
+    /// Returns a geometry, retirement, live-span, or
+    /// [`GraphError::InconsistentCheck`] error.
     pub fn learn_copy(&mut self, var: VarId, value: &[u8]) -> Result<(), GraphError> {
         self.validate_symbol(value)?;
         if self.ensure_variable_slot(var)? {
             return Ok(());
         }
         let value = self.pool.take_symbol_copy(value);
-        self.apply_known(var, value);
-        self.drive_peel();
-        Ok(())
-    }
-
-    pub(crate) fn preflight_resolved_copies(
-        &self,
-        first: VarId,
-        last: VarId,
-        value: &[u8],
-    ) -> Result<(), GraphError> {
-        self.validate_symbol(value)?;
-        // One ring, one check: the learn path grows only `known`. `waiting` is
-        // grown by `push_check` alone, and never by the batch this preflights.
-        self.known.check_range(first.get(), last.get())
-    }
-
-    pub(crate) fn learn_copy_preflighted(
-        &mut self,
-        var: VarId,
-        value: &[u8],
-    ) -> Result<(), GraphError> {
-        debug_assert_eq!(value.len(), self.symbol_len);
-        if self.ensure_variable_slot(var)? {
-            return Ok(());
-        }
-        let value = self.pool.take_symbol_copy(value);
-        self.apply_known(var, value);
-        self.drive_peel();
+        self.apply_known(var, value)?;
+        self.drive_peel()?;
         Ok(())
     }
 
     /// Ingest one validated check equation.
     ///
-    /// Known neighbours are folded out immediately; only the residual support is
-    /// retained. Duplicate check ids are ignored after full validation.
+    /// Known neighbours are folded out immediately (`rhs -= w * value`); only
+    /// the residual support is retained. Duplicate check ids are ignored after
+    /// full validation.
     ///
     /// # Errors
     ///
-    /// Returns a symbol, retirement, or live-span [`GraphError`] before graph
-    /// state is changed.
+    /// Returns a symbol, retirement, live-span, or
+    /// [`GraphError::InconsistentCheck`] error.
     pub fn push_check(
         &mut self,
         id: CheckId,
@@ -246,8 +216,6 @@ impl<W: EdgeWeight> Peeler<W> {
         if duplicate {
             return Ok(());
         }
-        // Dense rings only need their support endpoints materialized; every
-        // interior variable slot is created by the same growth.
         let min_var = edges.min_var();
         let max_var = edges.support().iter().copied().max().unwrap_or(min_var);
         let _ = self.known.ensure(min_var.get())?;
@@ -260,7 +228,7 @@ impl<W: EdgeWeight> Peeler<W> {
         weights.reserve(edges.len());
         for (var, weight) in edges.iter() {
             match self.known.get(var.get()) {
-                Lookup::Live(Some(value)) => W::mul_add(&mut reduced, weight, value),
+                Lookup::Live(Some(value)) => W::fold_known(&mut reduced, weight, value),
                 Lookup::Live(None) => {
                     support.push(var);
                     weights.push(weight);
@@ -271,8 +239,15 @@ impl<W: EdgeWeight> Peeler<W> {
             }
         }
 
-        let ready = support.len() == 1;
         let resolved = support.is_empty();
+        if resolved && !P::is_zero(&reduced) {
+            self.pool.recycle_symbol(reduced);
+            self.pool.recycle_support(support);
+            self.pool.recycle_weights(weights);
+            return Err(GraphError::InconsistentCheck { check: id.get() });
+        }
+
+        let ready = support.len() == 1;
         let min_var = support.iter().copied().min();
         for &var in &support {
             let (waiting, pool) = (&mut self.waiting, &mut self.pool);
@@ -288,10 +263,6 @@ impl<W: EdgeWeight> Peeler<W> {
             list.push(id);
         }
 
-        // Lower the mark for the row about to become live. It is only ever
-        // lowered here: when a row's own minimum rises in
-        // `refresh_min_after_removing` the mark is deliberately left stale-low,
-        // which is safe because the mark is a lower bound, never an estimate.
         if let Some(min) = min_var {
             self.row_min_low_water = self.row_min_low_water.min(min.get());
         }
@@ -311,16 +282,18 @@ impl<W: EdgeWeight> Peeler<W> {
         if ready {
             self.ripple.push(id);
         }
-        self.drive_peel();
+        self.drive_peel()?;
         Ok(())
     }
 
     /// Generate and ingest one check with reusable internal neighbour scratch.
     ///
+    /// External [`NeighborGen`] outputs are validated in full in release builds.
+    ///
     /// # Errors
     ///
-    /// Returns generator errors or the same errors as [`push_check`](Self::push_check).
-    /// Generator scratch is restored on every path.
+    /// Returns generator, edge validation, or [`push_check`](Self::push_check)
+    /// errors. Generator scratch is restored on every path.
     pub fn push_check_with<G: NeighborGen<Weight = W>>(
         &mut self,
         id: CheckId,
@@ -329,7 +302,10 @@ impl<W: EdgeWeight> Peeler<W> {
     ) -> Result<(), GraphError> {
         let mut scratch = mem::take(&mut self.neighbor_buf);
         let result = match generator.neighbors(id, &mut scratch) {
-            Ok(()) => self.push_check(id, scratch.generated_edges(), rhs),
+            Ok(()) => match scratch.edges() {
+                Ok(edges) => self.push_check(id, edges, rhs),
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         };
         self.neighbor_buf = scratch;
@@ -338,8 +314,8 @@ impl<W: EdgeWeight> Peeler<W> {
 
     /// Retire all variable state below `horizon`.
     ///
-    /// Rows still depending on a retired unknown are retired too. Rows whose old
-    /// minimum was already folded out remain useful and are retained.
+    /// Rows still depending on a retired unknown are retired too. Rows whose
+    /// old minimum was already folded out remain useful and are retained.
     ///
     /// # Errors
     ///
@@ -369,11 +345,6 @@ impl<W: EdgeWeight> Peeler<W> {
             }
         }
 
-        // Every live row's `min_var` is at or above the low-water mark, so once
-        // the mark reaches the horizon no row can qualify and the whole-row walk
-        // is pure cost. On a clean stream every row folds all its neighbours out
-        // at ingest, leaving `min_var` `None` everywhere and the mark at
-        // `u64::MAX`, so the scan never runs.
         if self.row_min_low_water < horizon.get() {
             let mut dropped_rows = 0usize;
             let mut dropped_unresolved = 0usize;
@@ -403,8 +374,6 @@ impl<W: EdgeWeight> Peeler<W> {
                     pool.recycle_weights(row.weights);
                 }
             }
-            // The scan visited every survivor, so the mark can be tightened to
-            // the exact minimum instead of merely left conservative.
             self.row_min_low_water = low_water;
             self.row_count -= dropped_rows;
             self.unresolved -= dropped_unresolved;
@@ -415,13 +384,10 @@ impl<W: EdgeWeight> Peeler<W> {
 
     /// Explicitly retire one check row.
     ///
-    /// Reverse-adjacency and ripple ids are deliberately left stale and validated
-    /// when observed; removing them eagerly would require extra scans.
-    ///
     /// # Errors
     ///
-    /// Returns [`GraphError::IndexRetired`] or [`GraphError::CheckRetired`] when
-    /// the check was already retired.
+    /// Returns [`GraphError::IndexRetired`] or [`GraphError::CheckRetired`]
+    /// when the check was already retired.
     pub fn retire_check(&mut self, id: CheckId) -> Result<(), GraphError> {
         self.rows.check_range(id.get(), id.get())?;
         match self.rows.get(id.get()) {
@@ -464,6 +430,63 @@ impl<W: EdgeWeight> Peeler<W> {
         Ok(())
     }
 
+    #[cfg(feature = "residual")]
+    pub(crate) fn row_rhs(&self, id: CheckId) -> Option<&[u8]> {
+        match self.rows.get(id.get()) {
+            Lookup::Live(RowSlot::Live(row)) => Some(&row.rhs),
+            Lookup::Live(RowSlot::Vacant | RowSlot::Retired) | Lookup::Vacant | Lookup::Retired => {
+                None
+            }
+        }
+    }
+
+    /// Snapshot all currently stalled rows into `scratch` indexed over the
+    /// ascending unknown variables in `unknowns`, returning a borrowed
+    /// [`ResidualView`](crate::residual::ResidualView) implementing
+    /// `gfm::hybrid::SparseEquationSource`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::GeometryOverflow`] if `unknowns.len() > u32::MAX`,
+    /// or [`GraphError::UnknownVariable`] if a stalled row mentions a variable
+    /// absent from `unknowns`.
+    #[cfg(feature = "residual")]
+    pub fn residual_into<'a>(
+        &'a self,
+        scratch: &'a mut crate::residual::ResidualScratch<W>,
+        unknowns: &super::VariableSet,
+    ) -> Result<crate::residual::ResidualView<'a, P, W>, GraphError>
+    where
+        W: crate::residual::ResidualWeight,
+    {
+        crate::residual::build_view_from_set(self, scratch, unknowns)
+    }
+
+    /// Snapshot all currently stalled rows into `scratch` indexed over an
+    /// explicit strictly-increasing slice of unknown variables.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `columns` is not strictly increasing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::GeometryOverflow`] if `columns.len() > u32::MAX`,
+    /// or [`GraphError::UnknownVariable`] if a stalled row mentions a variable
+    /// absent from `columns`.
+    #[cfg(feature = "residual")]
+    #[track_caller]
+    pub fn residual_for_columns<'a>(
+        &'a self,
+        scratch: &'a mut crate::residual::ResidualScratch<W>,
+        columns: &[VarId],
+    ) -> Result<crate::residual::ResidualView<'a, P, W>, GraphError>
+    where
+        W: crate::residual::ResidualWeight,
+    {
+        crate::residual::build_view_from_columns(self, scratch, columns)
+    }
+
     fn validate_symbol(&self, value: &[u8]) -> Result<(), GraphError> {
         if value.len() != self.symbol_len {
             return Err(GraphError::SymbolLengthMismatch {
@@ -474,18 +497,6 @@ impl<W: EdgeWeight> Peeler<W> {
         Ok(())
     }
 
-    /// Make the learn path's slot, reporting whether a value is already there.
-    ///
-    /// One lookup does all three jobs the learn path used to spend three on:
-    /// range validation, the duplicate-value probe, and slot creation.
-    /// `Ring::ensure` validates the whole range before it mutates and leaves the
-    /// ring exactly as it was on error, and `known` is the only ring the learn
-    /// path grows, so "limits reject input and never evict state" holds with one
-    /// fallible call. Probing after `ensure` rather than before is
-    /// observationally identical: creating a vacant slot for an id that is
-    /// in-range and live changes nothing a caller can see, and a retired or
-    /// out-of-span id is rejected by `ensure` with exactly the `GraphError` the
-    /// separate preflight used to raise.
     fn ensure_variable_slot(&mut self, var: VarId) -> Result<bool, GraphError> {
         Ok(self.known.ensure(var.get())?.is_some())
     }
@@ -517,17 +528,15 @@ impl<W: EdgeWeight> Peeler<W> {
         Ok(duplicate)
     }
 
-    fn apply_known(&mut self, var: VarId, value: Vec<u8>) {
-        // `waiting` holds a slot only for variables some live check registered
-        // against, so a variable nothing waits on costs one failed lookup —
-        // not a `mem::take` plus write-back to discover an empty list.
+    fn apply_known(&mut self, var: VarId, value: Vec<u8>) -> Result<(), GraphError> {
         let mut keys = match self.waiting.get_mut(var.get()) {
             Lookup::Live(list) if !list.is_empty() => mem::take(list),
             Lookup::Live(_) | Lookup::Vacant | Lookup::Retired => {
                 self.store_known(var, value);
-                return;
+                return Ok(());
             }
         };
+        let mut inconsistent: Option<CheckId> = None;
         for &check in &keys {
             let transition = match self.rows.get_mut(check.get()) {
                 Lookup::Live(RowSlot::Live(row)) if row.is_unresolved() => {
@@ -537,11 +546,14 @@ impl<W: EdgeWeight> Peeler<W> {
                     };
                     row.support.swap_remove(pos);
                     let weight = row.weights.swap_remove(pos);
-                    W::mul_add(&mut row.rhs, weight, &value);
+                    W::fold_known(&mut row.rhs, weight, &value);
                     row.refresh_min_after_removing(var);
                     match row.support.len() {
                         0 => {
                             row.resolved = true;
+                            if !P::is_zero(&row.rhs) {
+                                inconsistent.get_or_insert(check);
+                            }
                             2
                         }
                         1 => 1,
@@ -565,6 +577,10 @@ impl<W: EdgeWeight> Peeler<W> {
             self.pool.recycle_checks(keys);
         }
         self.store_known(var, value);
+        if let Some(check) = inconsistent {
+            return Err(GraphError::InconsistentCheck { check: check.get() });
+        }
+        Ok(())
     }
 
     fn store_known(&mut self, var: VarId, value: Vec<u8>) {
@@ -576,7 +592,7 @@ impl<W: EdgeWeight> Peeler<W> {
         }
     }
 
-    fn drive_peel(&mut self) {
+    fn drive_peel(&mut self) -> Result<(), GraphError> {
         while let Some(check) = self.ripple.pop() {
             let peeled = match self.rows.get_mut(check.get()) {
                 Lookup::Live(RowSlot::Live(row)) if !row.resolved && row.support.len() == 1 => {
@@ -596,8 +612,9 @@ impl<W: EdgeWeight> Peeler<W> {
             self.unresolved -= 1;
             W::scale_inv(&mut value, weight);
             self.recovered.push(var);
-            self.apply_known(var, value);
+            self.apply_known(var, value)?;
         }
+        Ok(())
     }
 
     fn trim_rows_front(&mut self) {
@@ -617,15 +634,15 @@ impl<W: EdgeWeight> Peeler<W> {
 #[cfg(test)]
 mod internal_tests {
     use super::*;
-    use crate::{Binary, Edges};
+    use crate::weight::{Bits, Unit};
     use core::num::NonZeroUsize;
 
     #[test]
     fn explicit_retirement_tolerates_stale_adjacency_and_ripple_ids() {
         let span = NonZeroUsize::new(8).unwrap();
-        let mut peeler = Peeler::<Binary>::new(1, PoolConfig::new(span, span)).unwrap();
+        let mut peeler = Peeler::<Bits>::new(1, PoolConfig::new(span, span)).unwrap();
         let support = [VarId::new(0), VarId::new(1)];
-        let weights = [Binary; 2];
+        let weights = [Unit; 2];
         let id = CheckId::new(0);
         peeler
             .push_check(id, Edges::new(&support, &weights).unwrap(), &[0xA5])
@@ -633,7 +650,7 @@ mod internal_tests {
         peeler.ripple.push(id);
 
         peeler.retire_check(id).unwrap();
-        peeler.drive_peel();
+        peeler.drive_peel().unwrap();
         peeler.learn_copy(support[0], &[0x11]).unwrap();
         peeler.learn_copy(support[1], &[0x22]).unwrap();
 
