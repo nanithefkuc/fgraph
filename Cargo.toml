@@ -61,6 +61,13 @@ internals = []
 lto = "thin"
 codegen-units = 1
 
+# Keep compute-heavy tests fast while preserving debug assertions and overflow
+# checks. Coverage runs select unoptimized instrumentation separately.
+[profile.test]
+opt-level = 1
+lto = "off"
+debug = "line-tables-only"
+
 [package.metadata.docs.rs]
 features = ["residual", "simd512"]
 rustdoc-args = ["--cfg", "docsrs"]

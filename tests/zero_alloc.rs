@@ -444,8 +444,9 @@ fn the_counter_observes_a_real_allocation() {
     let mut bytes: Vec<u8> = Vec::new();
     let before = alloc_count();
     for i in 0..1_000_000u32 {
-        bytes.push(i as u8);
+        bytes.push(std::hint::black_box(i as u8));
     }
+    let bytes = std::hint::black_box(bytes);
     let counted = alloc_count() - before;
     assert_eq!(bytes.len(), 1_000_000);
     assert!(

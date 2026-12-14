@@ -2,12 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, v0]
   pull_request:
-    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
 
 jobs:
   lint:
@@ -19,6 +23,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: stable-lint
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
       - run: cargo clippy --all-targets -- -D warnings
@@ -33,15 +39,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --no-default-features
-      - run: cargo test
-      - run: cargo test --features residual
-      - run: cargo test --all-features
+        with:
+          shared-key: stable-test-${{ matrix.os }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.148
+      - run: cargo nextest run --no-default-features
+      - run: cargo test --doc --no-default-features
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo nextest run
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo test --doc
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo nextest run --features residual
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo test --doc --features residual
+      - run: cargo nextest run --all-features
+      - run: cargo test --doc --all-features
 
   msrv:
     name: MSRV (1.93)
@@ -50,8 +69,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.93.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --no-default-features
-      - run: cargo test --all-features
+        with:
+          shared-key: msrv-1.93
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.148
+      - run: cargo nextest run --no-default-features
+      - run: cargo nextest run --all-features
 
   coverage:
     name: coverage (>=95%)
@@ -61,9 +85,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: Swatinem/rust-cache@v2
-      - run: cargo llvm-cov --all-features --summary-only --fail-under-lines 95
+        with:
+          shared-key: stable-cov
+          workspaces: |
+            . -> target
+            . -> target/llvm-cov-target
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.0,cargo-nextest@0.9.148
+      - run: cargo llvm-cov nextest --all-features --summary-only --fail-under-lines 95
 
   cross:
     name: cross-target (no_std)
@@ -74,5 +105,7 @@ jobs:
         with:
           targets: aarch64-unknown-linux-gnu,wasm32-wasip1
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: stable-cross
       - run: cargo build --target aarch64-unknown-linux-gnu --no-default-features
       - run: cargo build --target wasm32-wasip1 --no-default-features
