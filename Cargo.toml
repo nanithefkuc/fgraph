@@ -22,14 +22,14 @@ include = [
 path = "src/lib.rs"
 
 [dependencies]
-# Field arithmetic and packed-buffer kernels, exact-pinned so wire-facing
-# generation and execution resolve one copy across ecosystem consumers.
-fgf = { version = "=4.5.0", default-features = false, features = ["alloc"] }
+# Field arithmetic and packed-buffer kernels, declared with SemVer caret floors
+# so wire-facing generation and execution unify cleanly across consumers.
+fgf = { version = "4.5.0", default-features = false, features = ["alloc"] }
 # Optional sparse-to-dense residual elimination adapter behind `residual`.
-gfm = { version = "=2.2.3", default-features = false, optional = true }
+gfm = { version = "2.2.3", default-features = false, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-criterion = { version = "=0.8.2", default-features = false, features = [
+criterion = { version = "0.8", default-features = false, features = [
     "cargo_bench_support",
 ] }
 
