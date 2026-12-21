@@ -1,7 +1,5 @@
-//! Reusable symbol and adjacency storage for the peeling hot path.
+//! Reusable externally owned symbol buffers for the peeling hot path.
 
-use crate::id::{CheckId, VarId};
-use crate::weight::Coefficient;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
@@ -65,24 +63,19 @@ impl PoolConfig {
     }
 }
 
-/// Buffers reclaimed by retirement and reused by later ingest.
+/// Externally owned `Vec<u8>` symbol buffers reclaimed by duplicate `learn`
+/// calls and retirement, exposed via `Peeler::take_recycled`.
 #[derive(Debug)]
-pub(super) struct Pool<W> {
+pub(super) struct Pool {
     cap: usize,
     symbols: Vec<Vec<u8>>,
-    supports: Vec<Vec<VarId>>,
-    weights: Vec<Vec<W>>,
-    checks: Vec<Vec<CheckId>>,
 }
 
-impl<W: Coefficient> Pool<W> {
+impl Pool {
     pub(super) fn new(cap: usize) -> Self {
         Self {
             cap,
             symbols: Vec::new(),
-            supports: Vec::new(),
-            weights: Vec::new(),
-            checks: Vec::new(),
         }
     }
 
@@ -90,56 +83,10 @@ impl<W: Coefficient> Pool<W> {
         self.symbols.pop()
     }
 
-    pub(super) fn take_symbol_copy(&mut self, value: &[u8]) -> Vec<u8> {
-        let mut buffer = self.symbols.pop().unwrap_or_default();
-        buffer.clear();
-        buffer.extend_from_slice(value);
-        buffer
-    }
-
     pub(super) fn recycle_symbol(&mut self, mut buffer: Vec<u8>) {
         if buffer.capacity() != 0 && self.symbols.len() < self.cap {
             buffer.clear();
             self.symbols.push(buffer);
-        }
-    }
-
-    pub(super) fn take_support(&mut self) -> Vec<VarId> {
-        let mut support = self.supports.pop().unwrap_or_default();
-        support.clear();
-        support
-    }
-
-    pub(super) fn recycle_support(&mut self, mut support: Vec<VarId>) {
-        if support.capacity() != 0 && self.supports.len() < self.cap {
-            support.clear();
-            self.supports.push(support);
-        }
-    }
-
-    pub(super) fn take_weights(&mut self) -> Vec<W> {
-        let mut weights = self.weights.pop().unwrap_or_default();
-        weights.clear();
-        weights
-    }
-
-    pub(super) fn recycle_weights(&mut self, mut weights: Vec<W>) {
-        if weights.capacity() != 0 && self.weights.len() < self.cap {
-            weights.clear();
-            self.weights.push(weights);
-        }
-    }
-
-    pub(super) fn take_checks(&mut self) -> Vec<CheckId> {
-        let mut checks = self.checks.pop().unwrap_or_default();
-        checks.clear();
-        checks
-    }
-
-    pub(super) fn recycle_checks(&mut self, mut checks: Vec<CheckId>) {
-        if checks.capacity() != 0 && self.checks.len() < self.cap {
-            checks.clear();
-            self.checks.push(checks);
         }
     }
 }

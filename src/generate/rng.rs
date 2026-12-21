@@ -68,8 +68,8 @@ pub fn seed_for(id: u64, domain_sep: u64) -> u64 {
 /// Fill `out` with `out.len()` **distinct** offsets in `[0, span)`.
 ///
 /// Floyd's algorithm for sampling k distinct values from n: exactly k draws,
-/// no allocation, fixed draw order. A request for zero offsets consumes no
-/// draws.
+/// no allocation for `k <= 1024`, fixed draw order. A request for zero offsets
+/// consumes no draws.
 ///
 /// # Errors
 ///
@@ -134,10 +134,60 @@ pub fn sample_nonzero<F: Field>(rng: &mut SplitMix64) -> Weighted<F> {
     }
 }
 
+const EMPTY_SLOT: u32 = u32::MAX;
+const LINEAR_THRESHOLD: usize = 64;
+
 /// Floyd's k-of-n, with the span precondition already established.
+///
+/// Keeps an inline auto-vectorizable linear scan for `k <= 64` (zero stack
+/// overhead, no impact on callers' inlining or frame size), and outlines the
+/// open-addressed table path so larger `k` stays linear in `k`. Every `j` and
+/// `t` satisfies `val < span <= u32::MAX`, so `u32::MAX` is never a valid
+/// sample value.
+#[inline]
 pub(crate) fn sample_distinct(rng: &mut SplitMix64, span: u32, out: &mut [u32]) {
+    let k = out.len();
+    debug_assert!(
+        u64::from(span) >= k as u64,
+        "sample_distinct: span {span} < k {k}"
+    );
+    if k <= LINEAR_THRESHOLD {
+        sample_distinct_linear(rng, span, out);
+    } else {
+        sample_distinct_hashed(rng, span, out);
+    }
+}
+
+#[inline(never)]
+fn sample_distinct_hashed(rng: &mut SplitMix64, span: u32, out: &mut [u32]) {
+    let k = out.len();
+    match k {
+        65..=128 => {
+            let mut table = [EMPTY_SLOT; 256];
+            sample_distinct_table(rng, span, out, &mut table, 8);
+        }
+        129..=256 => {
+            let mut table = [EMPTY_SLOT; 512];
+            sample_distinct_table(rng, span, out, &mut table, 9);
+        }
+        257..=1024 => {
+            let mut table = [EMPTY_SLOT; 2048];
+            sample_distinct_table(rng, span, out, &mut table, 11);
+        }
+        _ => {
+            let cap = k
+                .checked_mul(2)
+                .and_then(usize::checked_next_power_of_two)
+                .expect("sample_distinct: table capacity overflows usize");
+            let mut table = alloc::vec![EMPTY_SLOT; cap];
+            sample_distinct_table(rng, span, out, &mut table, cap.trailing_zeros());
+        }
+    }
+}
+
+#[inline]
+fn sample_distinct_linear(rng: &mut SplitMix64, span: u32, out: &mut [u32]) {
     let k = out.len() as u32;
-    debug_assert!(span >= k, "sample_distinct: span {span} < k {k}");
     if k == 0 {
         return;
     }
@@ -145,6 +195,42 @@ pub(crate) fn sample_distinct(rng: &mut SplitMix64, span: u32, out: &mut [u32]) 
         let bound = NonZeroU32::new(j + 1).unwrap_or(NonZeroU32::MIN);
         let t = rng.below(bound);
         out[count] = if out[..count].contains(&t) { j } else { t };
+    }
+}
+
+#[inline]
+fn sample_distinct_table(
+    rng: &mut SplitMix64,
+    span: u32,
+    out: &mut [u32],
+    table: &mut [u32],
+    bits: u32,
+) {
+    let k = out.len() as u32;
+    let mask = table.len() - 1;
+    let shift = 32 - bits;
+    for (count, j) in ((span - k)..span).enumerate() {
+        let bound = NonZeroU32::new(j + 1).unwrap_or(NonZeroU32::MIN);
+        let t = rng.below(bound);
+        let mut idx = (t.wrapping_mul(0x9E37_79B1) >> shift) as usize;
+        let chosen = loop {
+            let slot = table[idx];
+            if slot == EMPTY_SLOT {
+                table[idx] = t;
+                break t;
+            }
+            if slot == t {
+                // `j` strictly increases each step, so it is guaranteed absent.
+                let mut j_idx = (j.wrapping_mul(0x9E37_79B1) >> shift) as usize;
+                while table[j_idx] != EMPTY_SLOT {
+                    j_idx = (j_idx + 1) & mask;
+                }
+                table[j_idx] = j;
+                break j;
+            }
+            idx = (idx + 1) & mask;
+        };
+        out[count] = chosen;
     }
 }
 
@@ -281,5 +367,33 @@ mod tests {
             assert!(!sample_nonzero::<Goldilocks>(&mut rng).get().is_zero());
             assert!(!sample_nonzero::<QuadMersenne31>(&mut rng).get().is_zero());
         }
+    }
+
+    #[test]
+    fn sample_distinct_matches_linear_floyd_across_all_tiers() {
+        for &k in &[0usize, 1, 2, 8, 9, 32, 33, 64, 65, 256, 257, 1024, 1025] {
+            for &span in &[
+                k as u32,
+                (k as u32).saturating_add(1),
+                (k as u32).saturating_mul(3).max(16),
+            ] {
+                let mut fast = alloc::vec![0u32; k];
+                let mut slow = alloc::vec![0u32; k];
+                let mut rng_fast = SplitMix64::new(0x1357_2468 ^ (k as u64) ^ u64::from(span));
+                let mut rng_slow = rng_fast.clone();
+                sample_distinct(&mut rng_fast, span, &mut fast);
+                sample_distinct_linear(&mut rng_slow, span, &mut slow);
+                assert_eq!(fast, slow, "mismatch for k={k}, span={span}");
+                assert_eq!(rng_fast.0, rng_slow.0, "rng drift for k={k}, span={span}");
+            }
+        }
+        // Check upper u32::MAX boundary where `EMPTY_SLOT == u32::MAX` must never collide.
+        let mut fast = [0u32; 12];
+        let mut slow = [0u32; 12];
+        let mut rng_fast = SplitMix64::new(0xCAFE_BABE);
+        let mut rng_slow = rng_fast.clone();
+        sample_distinct(&mut rng_fast, u32::MAX, &mut fast);
+        sample_distinct_linear(&mut rng_slow, u32::MAX, &mut slow);
+        assert_eq!(fast, slow);
     }
 }

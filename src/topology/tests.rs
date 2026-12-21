@@ -340,3 +340,134 @@ fn tanner_graph_validates_external_generator_and_supports_rebuild() {
         Err(GraphError::GeometryOverflow { .. })
     ));
 }
+
+#[test]
+fn csr_fast_path_and_validation_order_match_contract() {
+    // Strictly ascending rows take the fast path and match unsorted construction.
+    let sorted = TannerGraph::from_csr(6, &[0, 3, 6], &[0, 2, 5, 1, 3, 4]).unwrap();
+    let unsorted = TannerGraph::from_csr(6, &[0, 3, 6], &[5, 0, 2, 4, 1, 3]).unwrap();
+    assert_eq!(sorted, unsorted);
+
+    // Out-of-range column is reported even when it is the very first entry.
+    assert_eq!(
+        TannerGraph::from_csr(4, &[0, 1], &[9]),
+        Err(GraphError::CsrColumnOutOfRange {
+            row: 0,
+            column: 9,
+            columns: 4,
+        })
+    );
+    // Out-of-range column is reported before duplicate check, even when unsorted.
+    assert_eq!(
+        TannerGraph::from_csr(4, &[0, 3], &[2, 2, 9]),
+        Err(GraphError::CsrColumnOutOfRange {
+            row: 0,
+            column: 9,
+            columns: 4,
+        })
+    );
+    let w = |v: u8| Weighted::<Gf8>::new(Elem::<Gf8>::from_raw(v)).unwrap();
+    assert_eq!(
+        WeightedTannerGraph::<Gf8>::from_csr(4, &[0, 1], &[9], &[w(1)]),
+        Err(GraphError::CsrColumnOutOfRange {
+            row: 0,
+            column: 9,
+            columns: 4,
+        })
+    );
+    assert_eq!(
+        WeightedTannerGraph::<Gf8>::from_csr(4, &[0, 3], &[2, 2, 9], &[w(1), w(2), w(3)]),
+        Err(GraphError::CsrColumnOutOfRange {
+            row: 0,
+            column: 9,
+            columns: 4,
+        })
+    );
+
+    // Scalar codeword check true path.
+    assert!(sorted.is_codeword_scalar(&[Elem::<Mersenne31>::ZERO; 6]));
+
+    // Weighted strictly ascending vs unsorted with aligned weights.
+    let w_sorted =
+        WeightedTannerGraph::<Gf8>::from_csr(6, &[0, 3], &[0, 2, 5], &[w(1), w(2), w(3)]).unwrap();
+    let w_unsorted =
+        WeightedTannerGraph::<Gf8>::from_csr(6, &[0, 3], &[5, 0, 2], &[w(3), w(1), w(2)]).unwrap();
+    assert_eq!(w_sorted, w_unsorted);
+}
+
+#[test]
+fn row_eval_handles_empty_singleton_and_multi_chunk_rows() {
+    const SYM_LEN: usize = 8;
+    const VARS: usize = 70;
+    let symbols: Vec<u8> = (0..VARS * SYM_LEN)
+        .map(|i| (i as u8).wrapping_mul(19).wrapping_add(3))
+        .collect();
+    let all_vars: Vec<u32> = (0..VARS as u32).collect();
+    let weights: Vec<Weighted<Gf8>> = (0..VARS)
+        .map(|i| Weighted::<Gf8>::new(Elem::<Gf8>::from_raw(((i % 250) + 1) as u8)).unwrap())
+        .collect();
+
+    // Empty rows zero-fill non-zero destination buffers.
+    let mut dst = [0xFFu8; SYM_LEN];
+    csr::eval_bits_row(&[], &symbols, SYM_LEN, &mut dst);
+    assert_eq!(dst, [0u8; SYM_LEN]);
+    dst.fill(0xFF);
+    csr::eval_unit_lanes_row::<Gf8>(&[], &symbols, SYM_LEN, &mut dst);
+    assert_eq!(dst, [0u8; SYM_LEN]);
+    dst.fill(0xFF);
+    csr::eval_weighted_lanes_row::<Gf8>(&[], &[], &symbols, SYM_LEN, &mut dst);
+    assert_eq!(dst, [0u8; SYM_LEN]);
+
+    // Singleton rows copy/scale without reading stale destination contents.
+    dst.fill(0xAA);
+    csr::eval_bits_row(&[5], &symbols, SYM_LEN, &mut dst);
+    assert_eq!(dst, symbols[5 * SYM_LEN..6 * SYM_LEN]);
+    dst.fill(0xAA);
+    csr::eval_unit_lanes_row::<Gf8>(&[5], &symbols, SYM_LEN, &mut dst);
+    assert_eq!(dst, symbols[5 * SYM_LEN..6 * SYM_LEN]);
+    dst.fill(0xAA);
+    csr::eval_weighted_lanes_row::<Gf8>(&[5], &weights[5..6], &symbols, SYM_LEN, &mut dst);
+    let mut want = [0u8; SYM_LEN];
+    fgf::ops::mul_into::<Gf8>(
+        &mut want,
+        weights[5].get(),
+        &symbols[5 * SYM_LEN..6 * SYM_LEN],
+    );
+    assert_eq!(dst, want);
+
+    // Multi-chunk (> STACK_CHUNK = 64) rows match elementwise reference.
+    dst.fill(0x55);
+    csr::eval_bits_row(&all_vars, &symbols, SYM_LEN, &mut dst);
+    let mut want_bits = [0u8; SYM_LEN];
+    for &v in &all_vars {
+        fgf::ops::bits::xor_assign(
+            &mut want_bits,
+            &symbols[v as usize * SYM_LEN..(v as usize + 1) * SYM_LEN],
+        );
+    }
+    assert_eq!(dst, want_bits);
+
+    dst.fill(0x55);
+    csr::eval_unit_lanes_row::<Gf8>(&all_vars, &symbols, SYM_LEN, &mut dst);
+    assert_eq!(dst, want_bits);
+
+    dst.fill(0x55);
+    csr::eval_weighted_lanes_row::<Gf8>(&all_vars, &weights, &symbols, SYM_LEN, &mut dst);
+    let mut want_w = [0u8; SYM_LEN];
+    for (&v, &w) in all_vars.iter().zip(&weights) {
+        fgf::ops::mul_add::<Gf8>(
+            &mut want_w,
+            w.get(),
+            &symbols[v as usize * SYM_LEN..(v as usize + 1) * SYM_LEN],
+        );
+    }
+    assert_eq!(dst, want_w);
+
+    // Hard-decision parity ignores upper bits and matches every degree 1..=10.
+    let bits: Vec<u8> = (0..12u8).map(|i| (i.wrapping_mul(37)) ^ 0xFE).collect();
+    for deg in 1..=10usize {
+        let row: Vec<u32> = (0..deg as u32).collect();
+        let expected = row.iter().fold(0u8, |acc, &v| acc ^ (bits[v as usize] & 1));
+        assert_eq!(csr::row_parity_hard(&row, &bits), expected);
+    }
+}

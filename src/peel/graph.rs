@@ -2,37 +2,39 @@
 
 use crate::id::{CheckId, VarId};
 use crate::weight::{Coefficient, Unit};
-use alloc::vec::Vec;
+
+pub(super) const NO_SLOT: u32 = u32::MAX;
 
 /// One resident check after every known variable has been folded out.
+///
+/// Reduced RHS bytes live in `Peeler::symbol_slab` at `rhs_slot` (or `NO_SLOT`
+/// once resolved), and active unknown support/weights live contiguously at
+/// `edge_off..edge_off + edge_len` in `Peeler::edge_vars` / `Peeler::edge_weights`
+/// bucketed under power-of-two capacity class `edge_cls`.
 #[derive(Debug)]
-pub(super) struct CheckRow<W> {
-    pub(super) rhs: Vec<u8>,
-    pub(super) support: Vec<VarId>,
-    pub(super) weights: Vec<W>,
-    pub(super) min_var: Option<VarId>,
+pub(super) struct CheckRow {
+    pub(super) rhs_slot: u32,
+    pub(super) edge_off: u32,
+    pub(super) edge_len: u32,
+    pub(super) edge_cls: u8,
     pub(super) resolved: bool,
+    pub(super) min_var: Option<VarId>,
 }
 
-impl<W> CheckRow<W> {
+impl CheckRow {
+    #[inline]
     pub(super) fn is_unresolved(&self) -> bool {
-        !self.resolved && !self.support.is_empty()
-    }
-
-    pub(super) fn refresh_min_after_removing(&mut self, removed: VarId) {
-        if self.min_var == Some(removed) {
-            self.min_var = self.support.iter().copied().min();
-        }
+        !self.resolved && self.edge_len != 0
     }
 }
 
 /// One slot in the check-id ring.
 #[derive(Debug, Default)]
-pub(super) enum RowSlot<W> {
+pub(super) enum RowSlot {
     #[default]
     Vacant,
     Retired,
-    Live(CheckRow<W>),
+    Live(CheckRow),
 }
 
 /// A borrowed unresolved check equation.

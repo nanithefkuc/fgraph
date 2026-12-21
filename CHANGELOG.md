@@ -11,6 +11,22 @@ All notable changes to this project are documented here. The format follows
 - Relaxed `fgf`, `gfm`, and `criterion` dependency constraints from exact `=`
   pins to SemVer caret floors (`4.5.0`, `2.2.3`, and `0.8`) for single-copy
   Cargo unification (`U4`).
+- Optimized `TannerGraph::syndrome_hard` and `TannerGraph::is_codeword_hard`
+  with hoisted parity masking and unrolled row accumulation while keeping
+  early exit intact (`#7`).
+- Replaced per-symbol, per-edge-row, and per-adjacency-list `Vec` allocations
+  in `Peeler` with flat contiguous slabs and intrusive wait lists, and batched
+  slab-resident known-neighbor folding in `push_check` via `fgf` gather
+  operations (`#7`).
+- Eliminated redundant destination zero-fills in `eval_bits_row`,
+  `eval_unit_lanes_row`, and `eval_weighted_lanes_row` by initializing from the
+  first variable or `mul_into_gather*` chunk (`#7`).
+- Replaced the quadratic duplicate scan in `sample_distinct` with a bounded
+  open-addressed table while preserving exact Floyd `k`-of-`n` draw order and
+  outputs (`#7`).
+- Added a single-pass strictly-ascending fast path in `TannerGraph::from_csr`
+  and `WeightedTannerGraph::from_csr` preserving exact validation error order
+  (`#7`).
 
 ## [0.1.0] - 2026-12-14
 
