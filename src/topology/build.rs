@@ -275,16 +275,26 @@ impl TannerGraph {
         let mut check_ptr = vec![0u32; check_ptr_len];
         let mut check_var = Vec::with_capacity(total_edges);
         let mut var_ptr = vec![0u32; var_ptr_len];
-        let mut row_buf = Vec::new();
         let mut max_check_degree = 0u32;
 
-        for row in 0..checks_usize {
-            let entries = &check_vars[check_offsets[row]..check_offsets[row + 1]];
-            if entries.is_empty() {
+        let mut start = check_offsets[0];
+        for (row, &end) in check_offsets[1..].iter().enumerate() {
+            let entries = &check_vars[start..end];
+            start = end;
+            let Some(&first) = entries.first() else {
                 return Err(GraphError::EmptySupport);
+            };
+            if first >= variables {
+                return Err(GraphError::CsrColumnOutOfRange {
+                    row,
+                    column: u64::from(first),
+                    columns: u64::from(variables),
+                });
             }
-            row_buf.clear();
-            for &var in entries {
+            var_ptr[first as usize + 1] += 1;
+            let mut prev = first;
+            let mut strictly_sorted = true;
+            for &var in &entries[1..] {
                 if var >= variables {
                     return Err(GraphError::CsrColumnOutOfRange {
                         row,
@@ -292,19 +302,22 @@ impl TannerGraph {
                         columns: u64::from(variables),
                     });
                 }
-                row_buf.push(var);
-            }
-            row_buf.sort_unstable();
-            if let Some(pair) = row_buf.windows(2).find(|p| p[0] == p[1]) {
-                return Err(GraphError::DuplicateVariable {
-                    var: u64::from(pair[0]),
-                });
-            }
-            max_check_degree = max_check_degree.max(row_buf.len() as u32);
-            check_ptr[row] = check_var.len() as u32;
-            check_var.extend_from_slice(&row_buf);
-            for &var in &row_buf {
                 var_ptr[var as usize + 1] += 1;
+                strictly_sorted &= var > prev;
+                prev = var;
+            }
+            let row_start = check_var.len();
+            check_ptr[row] = row_start as u32;
+            max_check_degree = max_check_degree.max(entries.len() as u32);
+            check_var.extend_from_slice(entries);
+            if !strictly_sorted {
+                let row_slice = &mut check_var[row_start..];
+                row_slice.sort_unstable();
+                if let Some(pair) = row_slice.windows(2).find(|p| p[0] == p[1]) {
+                    return Err(GraphError::DuplicateVariable {
+                        var: u64::from(pair[0]),
+                    });
+                }
             }
         }
         check_ptr[checks_usize] = total_edges_u32;
@@ -453,16 +466,25 @@ impl<F: Field> WeightedTannerGraph<F> {
         let mut row_buf: Vec<(u32, Weighted<F>)> = Vec::new();
         let mut max_check_degree = 0u32;
 
-        for row in 0..checks_usize {
-            let start = check_offsets[row];
-            let end = check_offsets[row + 1];
+        let mut start = check_offsets[0];
+        for (row, &end) in check_offsets[1..].iter().enumerate() {
             let entries = &check_vars[start..end];
             let row_weights = &check_weights[start..end];
-            if entries.is_empty() {
+            start = end;
+            let Some(&first) = entries.first() else {
                 return Err(GraphError::EmptySupport);
+            };
+            if first >= variables {
+                return Err(GraphError::CsrColumnOutOfRange {
+                    row,
+                    column: u64::from(first),
+                    columns: u64::from(variables),
+                });
             }
-            row_buf.clear();
-            for (&var, &weight) in entries.iter().zip(row_weights) {
+            var_ptr[first as usize + 1] += 1;
+            let mut prev = first;
+            let mut strictly_sorted = true;
+            for &var in &entries[1..] {
                 if var >= variables {
                     return Err(GraphError::CsrColumnOutOfRange {
                         row,
@@ -470,20 +492,28 @@ impl<F: Field> WeightedTannerGraph<F> {
                         columns: u64::from(variables),
                     });
                 }
-                row_buf.push((var, weight));
-            }
-            row_buf.sort_unstable_by_key(|&(var, _)| var);
-            if let Some(pair) = row_buf.windows(2).find(|p| p[0].0 == p[1].0) {
-                return Err(GraphError::DuplicateVariable {
-                    var: u64::from(pair[0].0),
-                });
-            }
-            max_check_degree = max_check_degree.max(row_buf.len() as u32);
-            check_ptr[row] = check_var.len() as u32;
-            for &(var, weight) in &row_buf {
-                check_var.push(var);
-                weights.push(weight);
                 var_ptr[var as usize + 1] += 1;
+                strictly_sorted &= var > prev;
+                prev = var;
+            }
+            check_ptr[row] = check_var.len() as u32;
+            max_check_degree = max_check_degree.max(entries.len() as u32);
+            if strictly_sorted {
+                check_var.extend_from_slice(entries);
+                weights.extend_from_slice(row_weights);
+            } else {
+                row_buf.clear();
+                row_buf.extend(entries.iter().copied().zip(row_weights.iter().copied()));
+                row_buf.sort_unstable_by_key(|&(var, _)| var);
+                if let Some(pair) = row_buf.windows(2).find(|p| p[0].0 == p[1].0) {
+                    return Err(GraphError::DuplicateVariable {
+                        var: u64::from(pair[0].0),
+                    });
+                }
+                for &(var, weight) in &row_buf {
+                    check_var.push(var);
+                    weights.push(weight);
+                }
             }
         }
         check_ptr[checks_usize] = total_edges_u32;

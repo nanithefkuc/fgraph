@@ -671,3 +671,206 @@ fn variable_set_tracks_membership_ranges_and_retirement() {
         Err(GraphError::IndexRetired { index: 3, floor: 5 })
     ));
 }
+
+#[test]
+fn batched_gather_fold_preserves_sign_across_slab_and_owned_known_entries() {
+    // Mix Owned (`learn`) and Slab (`learn_copy`) known neighbors in the same check
+    // over Mersenne31 with both unit and weighted edges.
+    let vals: [[u8; 4]; 4] = [
+        Elem::<Mersenne31>::from_raw(11).to_raw().to_le_bytes(),
+        Elem::<Mersenne31>::from_raw(23).to_raw().to_le_bytes(),
+        Elem::<Mersenne31>::from_raw(37).to_raw().to_le_bytes(),
+        Elem::<Mersenne31>::from_raw(53).to_raw().to_le_bytes(),
+    ];
+    let ids = [VarId::new(0), VarId::new(1), VarId::new(2), VarId::new(3)];
+
+    // Unit Mersenne31: v0 (owned), v1 (slab), v2 (slab) known; v3 peeled.
+    let mut unit_rhs = [0u8; 4];
+    for v in &vals {
+        fgf::ops::add_assign::<Mersenne31>(&mut unit_rhs, v);
+    }
+    let mut unit_peeler = Peeler::<Lanes<Mersenne31>, Unit>::new(4, config(16)).unwrap();
+    unit_peeler.learn(ids[0], vals[0].to_vec()).unwrap();
+    unit_peeler.learn_copy(ids[1], &vals[1]).unwrap();
+    unit_peeler.learn_copy(ids[2], &vals[2]).unwrap();
+    unit_peeler
+        .push_check(
+            CheckId::new(0),
+            Edges::new(&ids, &[Unit; 4]).unwrap(),
+            &unit_rhs,
+        )
+        .unwrap();
+    assert_eq!(
+        unit_peeler.variable_state(ids[3]),
+        VariableState::Known(&vals[3])
+    );
+
+    // Weighted Mersenne31: v0 (owned), v1 (slab), v2 (slab) known; v3 peeled.
+    let w = |n: u32| Weighted::<Mersenne31>::new(Elem::<Mersenne31>::from_raw(n)).unwrap();
+    let ws = [w(3), w(5), w(7), w(11)];
+    let mut w_rhs = [0u8; 4];
+    for (wi, vi) in ws.iter().zip(&vals) {
+        fgf::ops::mul_add::<Mersenne31>(&mut w_rhs, wi.get(), vi);
+    }
+    let mut w_peeler =
+        Peeler::<Lanes<Mersenne31>, Weighted<Mersenne31>>::new(4, config(16)).unwrap();
+    w_peeler.learn(ids[0], vals[0].to_vec()).unwrap();
+    w_peeler.learn_copy(ids[1], &vals[1]).unwrap();
+    w_peeler.learn_copy(ids[2], &vals[2]).unwrap();
+    w_peeler
+        .push_check(CheckId::new(0), Edges::new(&ids, &ws).unwrap(), &w_rhs)
+        .unwrap();
+    assert_eq!(
+        w_peeler.variable_state(ids[3]),
+        VariableState::Known(&vals[3])
+    );
+
+    // Bits with >= 2 slab known neighbors and 1 remaining unknown, plus an empty
+    // consistent check and an empty inconsistent check.
+    let bvals = [[0x12u8, 0x34], [0x56, 0x78], [0x9A, 0xBC]];
+    let mut brhs = [0u8; 2];
+    for v in &bvals {
+        xor_assign(&mut brhs, v);
+    }
+    let mut b_peeler = Peeler::<Bits>::new(2, config(16)).unwrap();
+    b_peeler.learn_copy(ids[0], &bvals[0]).unwrap();
+    b_peeler.learn_copy(ids[1], &bvals[1]).unwrap();
+    b_peeler
+        .push_check(
+            CheckId::new(0),
+            Edges::new(&ids[..3], &[Unit; 3]).unwrap(),
+            &brhs,
+        )
+        .unwrap();
+    assert_eq!(
+        b_peeler.variable_state(ids[2]),
+        VariableState::Known(&bvals[2])
+    );
+    b_peeler
+        .push_check(
+            CheckId::new(1),
+            Edges::new(&ids[..3], &[Unit; 3]).unwrap(),
+            &brhs,
+        )
+        .unwrap();
+    let mut bad_rhs = brhs;
+    bad_rhs[0] ^= 1;
+    assert_eq!(
+        b_peeler.push_check(
+            CheckId::new(2),
+            Edges::new(&ids[..3], &[Unit; 3]).unwrap(),
+            &bad_rhs,
+        ),
+        Err(GraphError::InconsistentCheck { check: 2 })
+    );
+    assert_eq!(b_peeler.check_count(), 2);
+
+    // Retiring Owned entries recycles them into `take_recycled`.
+    unit_peeler.retire_below(VarId::new(1)).unwrap();
+    assert!(unit_peeler.take_recycled().is_some());
+}
+
+#[test]
+fn peeler_edge_cases_cover_owned_apply_duplicates_retirement_and_pool_config() {
+    let default_cfg = PoolConfig::new(
+        NonZeroUsize::new(16).unwrap(),
+        NonZeroUsize::new(16).unwrap(),
+    );
+    assert_eq!(default_cfg.pool_capacity(), None);
+    let explicit_cfg = default_cfg.with_pool_capacity(4);
+    assert_eq!(explicit_cfg.pool_capacity(), Some(4));
+
+    let mut peeler = Peeler::<Bits>::new(2, config(16)).unwrap();
+    let v0 = VarId::new(0);
+    let v1 = VarId::new(1);
+    let v2 = VarId::new(2);
+    let v3 = VarId::new(3);
+    let c0 = CheckId::new(0);
+    let c2 = CheckId::new(2);
+    let c3 = CheckId::new(3);
+
+    // Push c0 = {v0, v1} and duplicate c0 (ignored).
+    peeler
+        .push_check(
+            c0,
+            Edges::new(&[v0, v1], &[Unit; 2]).unwrap(),
+            &[0x33, 0xCC],
+        )
+        .unwrap();
+    peeler
+        .push_check(
+            c0,
+            Edges::new(&[v0, v1], &[Unit; 2]).unwrap(),
+            &[0xFF, 0xFF],
+        )
+        .unwrap();
+    assert_eq!(peeler.check_count(), 1);
+
+    // Learn v0 as an owned Vec AFTER c0 is waiting on it -> exercises Owned fold in apply_known
+    // and peels v1 into `recovered`.
+    peeler.learn(v0, vec![0x11, 0x22]).unwrap();
+    assert_eq!(
+        peeler.variable_state(v1),
+        VariableState::Known(&[0x22, 0xEE])
+    );
+    let rec: Vec<_> = peeler.drain_recovered().collect();
+    assert_eq!(rec, [v1]);
+
+    // Push c2 = {v2, v3} leaving c1 vacant, then c3 = {v0, v1} already resolved (min_var = None).
+    peeler
+        .push_check(
+            c2,
+            Edges::new(&[v2, v3], &[Unit; 2]).unwrap(),
+            &[0xAA, 0x55],
+        )
+        .unwrap();
+    peeler
+        .push_check(
+            c3,
+            Edges::new(&[v0, v1], &[Unit; 2]).unwrap(),
+            &[0x33, 0xCC],
+        )
+        .unwrap();
+    // stalled_rows skips resolved c0/c3 and vacant c1, yielding only c2.
+    assert_eq!(peeler.stalled_rows().count(), 1);
+
+    // Retire non-front c2 -> CheckRetired on duplicate retire and push.
+    peeler.retire_check(c2).unwrap();
+    assert_eq!(
+        peeler.retire_check(c2),
+        Err(GraphError::CheckRetired { check: 2 })
+    );
+    assert_eq!(
+        peeler.push_check(c2, Edges::new(&[v2, v3], &[Unit; 2]).unwrap(), &[0, 0]),
+        Err(GraphError::CheckRetired { check: 2 })
+    );
+
+    // Retire below v2 exercises Vacant/Retired/min_var==None/min_var>=horizon paths.
+    peeler.retire_below(v2).unwrap();
+    // c0 was trimmed below floor -> IndexRetired on both retire_check and push_check.
+    assert!(matches!(
+        peeler.retire_check(c0),
+        Err(GraphError::IndexRetired { index: 0, .. })
+    ));
+    assert!(matches!(
+        peeler.push_check(c0, Edges::new(&[v2, v3], &[Unit; 2]).unwrap(), &[0, 0]),
+        Err(GraphError::IndexRetired { index: 0, .. })
+    ));
+
+    // Failing external generator error propagates cleanly.
+    struct ErrGen;
+    impl NeighborGen for ErrGen {
+        type Weight = Unit;
+        fn neighbors(&self, _id: CheckId, out: &mut NeighborBuf<Unit>) -> Result<(), GraphError> {
+            out.clear();
+            Err(GraphError::EmptyDomain)
+        }
+        fn max_degree(&self) -> u32 {
+            1
+        }
+    }
+    assert_eq!(
+        peeler.push_check_with(CheckId::new(4), &ErrGen, &[0, 0]),
+        Err(GraphError::EmptyDomain)
+    );
+}

@@ -260,6 +260,11 @@ pub trait PeelAction<P: Payload>: Coefficient {
     ///
     /// Panics if `value` holds a partial element.
     fn scale_inv(value: &mut [u8], weight: Self);
+
+    /// Fold offset-addressed known symbols out of one contiguous backing region:
+    /// `dst -= sum(weights[i] * region[offsets[i]..offsets[i] + dst.len()])`.
+    #[doc(hidden)]
+    fn fold_known_offsets(dst: &mut [u8], offsets: &[u32], weights: &[Self], region: &[u8]);
 }
 
 impl PeelAction<Bits> for Unit {
@@ -271,6 +276,11 @@ impl PeelAction<Bits> for Unit {
 
     #[inline]
     fn scale_inv(_value: &mut [u8], _weight: Self) {}
+
+    #[inline]
+    fn fold_known_offsets(dst: &mut [u8], offsets: &[u32], _weights: &[Self], region: &[u8]) {
+        fgf::ops::bits::xor_gather_offsets(dst, offsets, region);
+    }
 }
 
 impl<F: FieldBuffer + 'static> PeelAction<Lanes<F>> for Unit {
@@ -282,6 +292,11 @@ impl<F: FieldBuffer + 'static> PeelAction<Lanes<F>> for Unit {
 
     #[inline]
     fn scale_inv(_value: &mut [u8], _weight: Self) {}
+
+    #[inline]
+    fn fold_known_offsets(dst: &mut [u8], offsets: &[u32], _weights: &[Self], region: &[u8]) {
+        fgf::ops::sub_gather_offsets::<F>(dst, offsets, region);
+    }
 }
 
 impl<F: FieldBuffer + 'static> PeelAction<Lanes<F>> for Weighted<F> {
@@ -295,6 +310,20 @@ impl<F: FieldBuffer + 'static> PeelAction<Lanes<F>> for Weighted<F> {
     fn scale_inv(value: &mut [u8], weight: Self) {
         debug_assert!(!weight.value.is_zero());
         fgf::ops::mul_assign::<F>(value, weight.value.inv());
+    }
+
+    #[inline]
+    fn fold_known_offsets(dst: &mut [u8], offsets: &[u32], weights: &[Self], region: &[u8]) {
+        debug_assert_eq!(offsets.len(), weights.len());
+        const CHUNK: usize = 64;
+        let mut coeffs = [Elem::<F>::ONE; CHUNK];
+        for (off_chunk, w_chunk) in offsets.chunks(CHUNK).zip(weights.chunks(CHUNK)) {
+            let n = off_chunk.len();
+            for i in 0..n {
+                coeffs[i] = w_chunk[i].value;
+            }
+            fgf::ops::mul_sub_gather_offsets::<F>(dst, &coeffs[..n], off_chunk, region);
+        }
     }
 }
 
@@ -431,6 +460,81 @@ mod tests {
         core::hash::Hash::hash(&a, &mut h1);
         core::hash::Hash::hash(&w, &mut h2);
         assert_eq!(h1.0, 0);
+    }
+
+    #[test]
+    fn fold_known_offsets_matches_scalar_fold_across_domains() {
+        const SYM_LEN: usize = 8;
+        let mut region = vec![0u8; 4 * SYM_LEN];
+        for (i, byte) in region.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(13).wrapping_add(1);
+        }
+        // Keep Mersenne31 lanes strictly canonical.
+        for chunk in region.as_chunks_mut::<4>().0 {
+            chunk[3] &= 0x7F;
+        }
+        let offsets = [
+            0u32,
+            SYM_LEN as u32,
+            (2 * SYM_LEN) as u32,
+            (3 * SYM_LEN) as u32,
+        ];
+
+        let mut dst_bits = [0xA5u8; SYM_LEN];
+        let mut ref_bits = dst_bits;
+        <Unit as PeelAction<Bits>>::fold_known_offsets(
+            &mut dst_bits,
+            &offsets,
+            &[Unit; 4],
+            &region,
+        );
+        for &off in &offsets {
+            let s = off as usize;
+            <Unit as PeelAction<Bits>>::fold_known(&mut ref_bits, Unit, &region[s..s + SYM_LEN]);
+        }
+        assert_eq!(dst_bits, ref_bits);
+
+        let mut dst_m31_u = [0u8; SYM_LEN];
+        let mut ref_m31_u = dst_m31_u;
+        <Unit as PeelAction<Lanes<Mersenne31>>>::fold_known_offsets(
+            &mut dst_m31_u,
+            &offsets,
+            &[Unit; 4],
+            &region,
+        );
+        for &off in &offsets {
+            let s = off as usize;
+            <Unit as PeelAction<Lanes<Mersenne31>>>::fold_known(
+                &mut ref_m31_u,
+                Unit,
+                &region[s..s + SYM_LEN],
+            );
+        }
+        assert_eq!(dst_m31_u, ref_m31_u);
+
+        let ws = [
+            Weighted::<Mersenne31>::new(Elem::<Mersenne31>::from_raw(3)).unwrap(),
+            Weighted::<Mersenne31>::new(Elem::<Mersenne31>::from_raw(5)).unwrap(),
+            Weighted::<Mersenne31>::new(Elem::<Mersenne31>::from_raw(7)).unwrap(),
+            Weighted::<Mersenne31>::new(Elem::<Mersenne31>::from_raw(11)).unwrap(),
+        ];
+        let mut dst_m31_w = [1u8, 0, 0, 0, 2, 0, 0, 0];
+        let mut ref_m31_w = dst_m31_w;
+        <Weighted<Mersenne31> as PeelAction<Lanes<Mersenne31>>>::fold_known_offsets(
+            &mut dst_m31_w,
+            &offsets,
+            &ws,
+            &region,
+        );
+        for (&off, &w) in offsets.iter().zip(&ws) {
+            let s = off as usize;
+            <Weighted<Mersenne31> as PeelAction<Lanes<Mersenne31>>>::fold_known(
+                &mut ref_m31_w,
+                w,
+                &region[s..s + SYM_LEN],
+            );
+        }
+        assert_eq!(dst_m31_w, ref_m31_w);
     }
 
     struct DummyHash(u64);

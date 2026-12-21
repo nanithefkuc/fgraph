@@ -136,14 +136,11 @@ impl TannerGraph {
             self.checks,
             out.len()
         );
-        for (check, slot) in out.iter_mut().enumerate() {
-            let start = self.check_ptr[check] as usize;
-            let end = self.check_ptr[check + 1] as usize;
-            let mut parity = 0u8;
-            for &var in &self.check_var[start..end] {
-                parity ^= bits[var as usize] & 1;
-            }
-            *slot = parity;
+        let mut start = self.check_ptr[0] as usize;
+        for (&end_u32, slot) in self.check_ptr[1..].iter().zip(out.iter_mut()) {
+            let end = end_u32 as usize;
+            *slot = row_parity_hard(&self.check_var[start..end], bits);
+            start = end;
         }
     }
 
@@ -162,16 +159,13 @@ impl TannerGraph {
             self.variables,
             bits.len()
         );
-        for check in 0..self.checks as usize {
-            let start = self.check_ptr[check] as usize;
-            let end = self.check_ptr[check + 1] as usize;
-            let mut parity = 0u8;
-            for &var in &self.check_var[start..end] {
-                parity ^= bits[var as usize] & 1;
-            }
-            if parity != 0 {
+        let mut start = self.check_ptr[0] as usize;
+        for &end_u32 in &self.check_ptr[1..] {
+            let end = end_u32 as usize;
+            if row_parity_hard(&self.check_var[start..end], bits) != 0 {
                 return false;
             }
+            start = end;
         }
         true
     }
@@ -717,11 +711,28 @@ fn check_slab_geometry(
     );
 }
 
-fn eval_bits_row(vars: &[u32], symbols: &[u8], symbol_len: usize, dst: &mut [u8]) {
-    dst.fill(0);
+#[inline(always)]
+pub(super) fn row_parity_hard(row: &[u32], bits: &[u8]) -> u8 {
+    let mut parity = 0u8;
+    for &var in row {
+        parity ^= bits[var as usize];
+    }
+    parity & 1
+}
+
+pub(super) fn eval_bits_row(vars: &[u32], symbols: &[u8], symbol_len: usize, dst: &mut [u8]) {
+    let Some((&first, rest)) = vars.split_first() else {
+        dst.fill(0);
+        return;
+    };
+    let first_start = first as usize * symbol_len;
+    dst.copy_from_slice(&symbols[first_start..first_start + symbol_len]);
+    if rest.is_empty() {
+        return;
+    }
     if symbols.len() <= u32::MAX as usize {
         let mut offsets = [0u32; STACK_CHUNK];
-        for chunk in vars.chunks(STACK_CHUNK) {
+        for chunk in rest.chunks(STACK_CHUNK) {
             for (slot, &var) in offsets.iter_mut().zip(chunk) {
                 *slot = (var as usize * symbol_len) as u32;
             }
@@ -729,7 +740,7 @@ fn eval_bits_row(vars: &[u32], symbols: &[u8], symbol_len: usize, dst: &mut [u8]
         }
     } else {
         let mut slices = [&symbols[..0]; STACK_CHUNK];
-        for chunk in vars.chunks(STACK_CHUNK) {
+        for chunk in rest.chunks(STACK_CHUNK) {
             for (slot, &var) in slices.iter_mut().zip(chunk) {
                 let start = var as usize * symbol_len;
                 *slot = &symbols[start..start + symbol_len];
@@ -739,16 +750,24 @@ fn eval_bits_row(vars: &[u32], symbols: &[u8], symbol_len: usize, dst: &mut [u8]
     }
 }
 
-fn eval_unit_lanes_row<F: FieldBuffer>(
+pub(super) fn eval_unit_lanes_row<F: FieldBuffer>(
     vars: &[u32],
     symbols: &[u8],
     symbol_len: usize,
     dst: &mut [u8],
 ) {
-    dst.fill(0);
+    let Some((&first, rest)) = vars.split_first() else {
+        dst.fill(0);
+        return;
+    };
+    let first_start = first as usize * symbol_len;
+    dst.copy_from_slice(&symbols[first_start..first_start + symbol_len]);
+    if rest.is_empty() {
+        return;
+    }
     if symbols.len() <= u32::MAX as usize {
         let mut offsets = [0u32; STACK_CHUNK];
-        for chunk in vars.chunks(STACK_CHUNK) {
+        for chunk in rest.chunks(STACK_CHUNK) {
             for (slot, &var) in offsets.iter_mut().zip(chunk) {
                 *slot = (var as usize * symbol_len) as u32;
             }
@@ -756,7 +775,7 @@ fn eval_unit_lanes_row<F: FieldBuffer>(
         }
     } else {
         let mut slices = [&symbols[..0]; STACK_CHUNK];
-        for chunk in vars.chunks(STACK_CHUNK) {
+        for chunk in rest.chunks(STACK_CHUNK) {
             for (slot, &var) in slices.iter_mut().zip(chunk) {
                 let start = var as usize * symbol_len;
                 *slot = &symbols[start..start + symbol_len];
@@ -766,27 +785,37 @@ fn eval_unit_lanes_row<F: FieldBuffer>(
     }
 }
 
-fn eval_weighted_lanes_row<F: FieldBuffer>(
+pub(super) fn eval_weighted_lanes_row<F: FieldBuffer>(
     vars: &[u32],
     weights: &[Weighted<F>],
     symbols: &[u8],
     symbol_len: usize,
     dst: &mut [u8],
 ) {
-    dst.fill(0);
+    if vars.is_empty() {
+        dst.fill(0);
+        return;
+    }
     let mut coeffs = [Elem::<F>::ONE; STACK_CHUNK];
     if symbols.len() <= u32::MAX as usize {
         let mut offsets = [0u32; STACK_CHUNK];
+        let mut first_chunk = true;
         for (var_chunk, weight_chunk) in vars.chunks(STACK_CHUNK).zip(weights.chunks(STACK_CHUNK)) {
             let n = var_chunk.len();
             for i in 0..n {
                 offsets[i] = (var_chunk[i] as usize * symbol_len) as u32;
                 coeffs[i] = weight_chunk[i].get();
             }
-            fgf::ops::mul_add_gather_offsets::<F>(dst, &coeffs[..n], &offsets[..n], symbols);
+            if first_chunk {
+                fgf::ops::mul_into_gather_offsets::<F>(dst, &coeffs[..n], &offsets[..n], symbols);
+                first_chunk = false;
+            } else {
+                fgf::ops::mul_add_gather_offsets::<F>(dst, &coeffs[..n], &offsets[..n], symbols);
+            }
         }
     } else {
         let mut slices = [&symbols[..0]; STACK_CHUNK];
+        let mut first_chunk = true;
         for (var_chunk, weight_chunk) in vars.chunks(STACK_CHUNK).zip(weights.chunks(STACK_CHUNK)) {
             let n = var_chunk.len();
             for i in 0..n {
@@ -794,7 +823,12 @@ fn eval_weighted_lanes_row<F: FieldBuffer>(
                 slices[i] = &symbols[start..start + symbol_len];
                 coeffs[i] = weight_chunk[i].get();
             }
-            fgf::ops::mul_add_gather::<F>(dst, &coeffs[..n], &slices[..n]);
+            if first_chunk {
+                fgf::ops::mul_into_gather::<F>(dst, &coeffs[..n], &slices[..n]);
+                first_chunk = false;
+            } else {
+                fgf::ops::mul_add_gather::<F>(dst, &coeffs[..n], &slices[..n]);
+            }
         }
     }
 }
