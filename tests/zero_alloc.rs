@@ -78,6 +78,7 @@ fn steady_state_paths_are_allocation_free() {
     warm_weighted_gf8_peeling_stream_never_allocates();
     warm_prime_unit_peeling_stream_never_allocates();
     tanner_graph_syndrome_evaluation_never_allocates();
+    tanner_graph_edge_check_queries_never_allocates();
     #[cfg(feature = "residual")]
     warm_residual_snapshot_never_allocates();
     the_counter_observes_a_real_allocation();
@@ -368,6 +369,35 @@ fn tanner_graph_syndrome_evaluation_never_allocates() {
     assert_eq!(
         counted, 0,
         "TannerGraph syndrome evaluation allocated {counted} times"
+    );
+}
+
+fn tanner_graph_edge_check_queries_never_allocates() {
+    use fgraph::EdgeId;
+
+    let graph = TannerGraph::from_csr(7, &[0, 4, 8, 12], &[0, 2, 4, 6, 1, 2, 5, 6, 3, 4, 5, 6])
+        .expect("valid Hamming graph");
+    let indexed = graph.clone().with_edge_check_index();
+    let edges = graph.edge_count();
+    let mut edge_checks = vec![0u32; edges as usize];
+    let mut var_checks = vec![0u32; edges as usize];
+
+    let before = alloc_count();
+    for _ in 0..1_000 {
+        for e in 0..edges {
+            std::hint::black_box(graph.edge_check(EdgeId::new(e)));
+            std::hint::black_box(indexed.edge_check(EdgeId::new(e)));
+        }
+        graph.edge_checks_into(&mut edge_checks);
+        indexed.edge_checks_into(&mut edge_checks);
+        graph.variable_checks_into(&mut var_checks);
+        indexed.variable_checks_into(&mut var_checks);
+        std::hint::black_box((&edge_checks, &var_checks));
+    }
+    let counted = alloc_count() - before;
+    assert_eq!(
+        counted, 0,
+        "TannerGraph edge_check queries allocated {counted} times"
     );
 }
 
