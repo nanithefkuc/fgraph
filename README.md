@@ -40,7 +40,7 @@ The minimum supported Rust version is `1.93` (edition `2024`).
 
 ```toml
 [dependencies]
-fgraph = "=0.1.0"
+fgraph = "0.1.2"
 fgf = "=4.5.0"
 ```
 
