@@ -3,6 +3,7 @@
 use crate::id::EdgeId;
 use crate::weight::Weighted;
 use alloc::boxed::Box;
+use alloc::vec;
 use core::ops::Range;
 use fgf::{Elem, Field, FieldBuffer, FieldElem};
 
@@ -14,17 +15,34 @@ const STACK_CHUNK: usize = 64;
 /// with each check row's adjacent variables sorted ascending. The check CSR
 /// maps each check to its variables; the variable CSR maps each variable to
 /// its incident [`EdgeId`]s in ascending check order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TannerGraph {
     pub(super) check_ptr: Box<[u32]>,
     pub(super) check_var: Box<[u32]>,
     pub(super) var_ptr: Box<[u32]>,
     pub(super) var_edge: Box<[EdgeId]>,
+    pub(super) edge_check: Option<Box<[u32]>>,
     pub(super) variables: u32,
     pub(super) checks: u32,
     pub(super) max_check_degree: u32,
     pub(super) max_var_degree: u32,
 }
+
+impl PartialEq for TannerGraph {
+    fn eq(&self, other: &Self) -> bool {
+        // Equality compares graph topology only; `edge_check` is a derived lookup cache.
+        self.variables == other.variables
+            && self.checks == other.checks
+            && self.max_check_degree == other.max_check_degree
+            && self.max_var_degree == other.max_var_degree
+            && self.check_ptr == other.check_ptr
+            && self.check_var == other.check_var
+            && self.var_ptr == other.var_ptr
+            && self.var_edge == other.var_edge
+    }
+}
+
+impl Eq for TannerGraph {}
 
 impl TannerGraph {
     /// Number of variable nodes.
@@ -104,14 +122,116 @@ impl TannerGraph {
     }
 
     /// Check endpoint of `edge`.
+    ///
+    /// Runs in `O(1)` when the edge-to-check index has been precomputed via
+    /// [`Self::with_edge_check_index`] or [`Self::precompute_edge_checks`], and
+    /// falls back to binary search over check row offsets otherwise.
+    #[inline]
     #[must_use]
     pub fn edge_check(&self, edge: EdgeId) -> Option<u32> {
         let raw = edge.get();
+        if let Some(index) = self.edge_check.as_deref() {
+            return index.get(raw as usize).copied();
+        }
         if raw >= self.edge_count() {
             return None;
         }
         let boundary = self.check_ptr.partition_point(|&start| start <= raw);
         u32::try_from(boundary - 1).ok()
+    }
+
+    /// Consume this graph and return it with an `O(1)` edge-to-check lookup
+    /// index precomputed.
+    #[must_use]
+    pub fn with_edge_check_index(mut self) -> Self {
+        self.precompute_edge_checks();
+        self
+    }
+
+    /// Precompute the optional `O(1)` edge-to-check lookup index in place.
+    ///
+    /// No-op if the index is already present. Empty graphs store an empty
+    /// index so [`Self::has_edge_check_index`] reports `true` unambiguously.
+    pub fn precompute_edge_checks(&mut self) {
+        if self.edge_check.is_some() {
+            return;
+        }
+        let mut index = vec![0u32; self.edge_count() as usize];
+        self.edge_checks_into(&mut index);
+        self.edge_check = Some(index.into_boxed_slice());
+    }
+
+    /// Returns whether the `O(1)` edge-to-check lookup index is precomputed.
+    #[inline]
+    #[must_use]
+    pub const fn has_edge_check_index(&self) -> bool {
+        self.edge_check.is_some()
+    }
+
+    /// Fill `out` with the check endpoint of every edge in canonical edge order
+    /// (`0..edge_count`) in a single `O(E)` linear scan.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `out.len() != self.edge_count()`.
+    #[track_caller]
+    pub fn edge_checks_into(&self, out: &mut [u32]) {
+        let edge_count = self.edge_count() as usize;
+        assert_eq!(
+            out.len(),
+            edge_count,
+            "TannerGraph::edge_checks_into: expected {edge_count} edge slots, got {}",
+            out.len()
+        );
+        let mut start = self.check_ptr[0] as usize;
+        for (check, &end_u32) in self.check_ptr[1..].iter().enumerate() {
+            let end = end_u32 as usize;
+            out[start..end].fill(check as u32);
+            start = end;
+        }
+    }
+
+    /// Fill `out` with the check endpoint of every entry in the variable CSR,
+    /// parallel to the concatenated `variable_edges` slices.
+    ///
+    /// Runs in a single `O(E)` linear scan when the edge-to-check index is
+    /// precomputed; otherwise resolves each variable's ascending incident edges
+    /// via a zero-allocation monotone search over check row offsets.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `out.len() != self.edge_count()`.
+    #[track_caller]
+    pub fn variable_checks_into(&self, out: &mut [u32]) {
+        let edge_count = self.edge_count() as usize;
+        assert_eq!(
+            out.len(),
+            edge_count,
+            "TannerGraph::variable_checks_into: expected {edge_count} edge slots, got {}",
+            out.len()
+        );
+        if let Some(index) = self.edge_check.as_deref() {
+            for (slot, &edge) in out.iter_mut().zip(self.var_edge.iter()) {
+                *slot = index[edge.get() as usize];
+            }
+        } else {
+            let mut var_start = self.var_ptr[0] as usize;
+            for &var_end_u32 in &self.var_ptr[1..] {
+                let var_end = var_end_u32 as usize;
+                let mut check = 0usize;
+                for (slot, &edge) in out[var_start..var_end]
+                    .iter_mut()
+                    .zip(&self.var_edge[var_start..var_end])
+                {
+                    let raw = edge.get();
+                    // Incident edges per variable are strictly ascending, so `check` never moves backward.
+                    let step = self.check_ptr[check..].partition_point(|&start| start <= raw);
+                    check += step - 1;
+                    *slot = check as u32;
+                }
+                var_start = var_end;
+            }
+        }
     }
 
     /// Evaluate binary hard-decision syndrome: `out[c] = XOR_{v in N(c)} (bits[v] & 1)`.
@@ -466,6 +586,51 @@ impl<F: Field> WeightedTannerGraph<F> {
     #[must_use]
     pub const fn max_variable_degree(&self) -> u32 {
         self.topology.max_variable_degree()
+    }
+
+    /// Consume this weighted graph and return it with an `O(1)` edge-to-check
+    /// lookup index precomputed on its topology.
+    #[must_use]
+    pub fn with_edge_check_index(mut self) -> Self {
+        self.topology.precompute_edge_checks();
+        self
+    }
+
+    /// Precompute the optional `O(1)` edge-to-check lookup index on the
+    /// underlying topology in place.
+    pub fn precompute_edge_checks(&mut self) {
+        self.topology.precompute_edge_checks();
+    }
+
+    /// Returns whether the underlying topology has a precomputed `O(1)`
+    /// edge-to-check lookup index.
+    #[inline]
+    #[must_use]
+    pub const fn has_edge_check_index(&self) -> bool {
+        self.topology.has_edge_check_index()
+    }
+
+    /// Fill `out` with the check endpoint of every edge in canonical edge order
+    /// (`0..edge_count`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `out.len() != self.edge_count()`.
+    #[track_caller]
+    pub fn edge_checks_into(&self, out: &mut [u32]) {
+        self.topology.edge_checks_into(out);
+    }
+
+    /// Fill `out` with the check endpoint of every entry in the variable CSR,
+    /// parallel to the concatenated `variable_edges` slices of
+    /// [`Self::topology`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `out.len() != self.edge_count()`.
+    #[track_caller]
+    pub fn variable_checks_into(&self, out: &mut [u32]) {
+        self.topology.variable_checks_into(out);
     }
 
     /// Non-zero weight attached to `edge`.

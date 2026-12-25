@@ -471,3 +471,239 @@ fn row_eval_handles_empty_singleton_and_multi_chunk_rows() {
         assert_eq!(csr::row_parity_hard(&row, &bits), expected);
     }
 }
+
+#[test]
+fn edge_check_index_equality_bulk_queries_and_empty_graphs() {
+    // Non-trivial graph: verify indexed/unindexed equivalence, symmetry, and bulk fills.
+    let generator = Uniform::new(32, Constant::new(5).unwrap(), 0x1234_5678).unwrap();
+    let base = TannerGraph::from_generator(&generator, 32, 16).unwrap();
+    assert!(!base.has_edge_check_index());
+
+    let mut indexed = base.clone().with_edge_check_index();
+    assert!(indexed.has_edge_check_index());
+    // Repeated precomputation is an idempotent no-op.
+    indexed.precompute_edge_checks();
+    assert!(indexed.has_edge_check_index());
+
+    // PartialEq / Eq ignore the derived edge_check cache symmetrically.
+    assert_eq!(base, indexed);
+    assert_eq!(indexed, base);
+    let other = TannerGraph::from_csr(4, &[0, 2], &[0, 1]).unwrap();
+    assert_ne!(base, other);
+    assert_ne!(indexed, other);
+
+    let edges = base.edge_count();
+    let mut base_edge_checks = vec![u32::MAX; edges as usize];
+    let mut idx_edge_checks = vec![u32::MAX; edges as usize];
+    base.edge_checks_into(&mut base_edge_checks);
+    indexed.edge_checks_into(&mut idx_edge_checks);
+    assert_eq!(base_edge_checks, idx_edge_checks);
+
+    for e in 0..edges {
+        let edge = EdgeId(e);
+        let expected = base.edge_check(edge);
+        assert_eq!(expected, indexed.edge_check(edge));
+        assert_eq!(expected, Some(base_edge_checks[e as usize]));
+    }
+    assert_eq!(base.edge_check(EdgeId(edges)), None);
+    assert_eq!(indexed.edge_check(EdgeId(edges)), None);
+    assert_eq!(base.edge_check(EdgeId(u32::MAX)), None);
+    assert_eq!(indexed.edge_check(EdgeId(u32::MAX)), None);
+
+    let mut base_var_checks = vec![u32::MAX; edges as usize];
+    let mut idx_var_checks = vec![u32::MAX; edges as usize];
+    base.variable_checks_into(&mut base_var_checks);
+    indexed.variable_checks_into(&mut idx_var_checks);
+    assert_eq!(base_var_checks, idx_var_checks);
+
+    for var in 0..base.variable_count() {
+        let range = base.variable_edge_range(var).unwrap();
+        let var_edges = base.variable_edges(var).unwrap();
+        for (offset, &edge) in var_edges.iter().enumerate() {
+            assert_eq!(
+                Some(base_var_checks[range.start + offset]),
+                base.edge_check(edge)
+            );
+        }
+    }
+
+    // Empty graphs: edge_count() == 0 still records Some(Box::from([])) unambiguously.
+    let empty = TannerGraph::from_generator(&generator, 32, 0).unwrap();
+    assert_eq!(empty.edge_count(), 0);
+    assert!(!empty.has_edge_check_index());
+    let empty_indexed = empty.clone().with_edge_check_index();
+    assert!(empty_indexed.has_edge_check_index());
+    assert_eq!(empty, empty_indexed);
+    assert_eq!(empty_indexed, empty);
+    assert_eq!(empty.edge_check(EdgeId(0)), None);
+    assert_eq!(empty_indexed.edge_check(EdgeId(0)), None);
+    empty.edge_checks_into(&mut []);
+    empty_indexed.edge_checks_into(&mut []);
+    empty.variable_checks_into(&mut []);
+    empty_indexed.variable_checks_into(&mut []);
+
+    // WeightedTannerGraph forwarding and equality delegation.
+    let wgen =
+        WeightedUniform::<Mersenne31, _>::new(16, Constant::new(3).unwrap(), 11, 22).unwrap();
+    let wg = WeightedTannerGraph::from_generator(&wgen, 16, 8).unwrap();
+    assert!(!wg.has_edge_check_index());
+    let mut wg_indexed = wg.clone().with_edge_check_index();
+    assert!(wg_indexed.has_edge_check_index());
+    wg_indexed.precompute_edge_checks();
+    assert!(wg_indexed.has_edge_check_index());
+    assert_eq!(wg, wg_indexed);
+    assert_eq!(wg_indexed, wg);
+
+    let wg_edges = wg.edge_count() as usize;
+    let mut wg_ec = vec![u32::MAX; wg_edges];
+    let mut wg_ec_idx = vec![u32::MAX; wg_edges];
+    let mut wg_vc = vec![u32::MAX; wg_edges];
+    let mut wg_vc_idx = vec![u32::MAX; wg_edges];
+    wg.edge_checks_into(&mut wg_ec);
+    wg_indexed.edge_checks_into(&mut wg_ec_idx);
+    wg.variable_checks_into(&mut wg_vc);
+    wg_indexed.variable_checks_into(&mut wg_vc_idx);
+    assert_eq!(wg_ec, wg_ec_idx);
+    assert_eq!(wg_vc, wg_vc_idx);
+    for e in 0..wg_edges as u32 {
+        assert_eq!(wg.topology().edge_check(EdgeId(e)), Some(wg_ec[e as usize]));
+    }
+    let wg_empty = WeightedTannerGraph::from_generator(&wgen, 16, 0).unwrap();
+    let mut wg_empty_mut = wg_empty.clone();
+    wg_empty_mut.precompute_edge_checks();
+    assert!(!wg_empty.has_edge_check_index());
+    assert!(wg_empty_mut.has_edge_check_index());
+    assert_eq!(wg_empty, wg_empty_mut);
+    wg_empty_mut.edge_checks_into(&mut []);
+    wg_empty_mut.variable_checks_into(&mut []);
+}
+
+#[test]
+fn rebuild_from_generator_preserves_edge_check_index_flag() {
+    let g1 = Uniform::new(8, Constant::new(2).unwrap(), 101).unwrap();
+    let g2 = Uniform::new(12, Constant::new(4).unwrap(), 202).unwrap();
+    let mut scratch = BuildScratch::new(4);
+
+    // Unindexed remains unindexed.
+    let mut plain = TannerGraph::from_generator_with_scratch(&g1, 8, 4, &mut scratch).unwrap();
+    assert!(!plain.has_edge_check_index());
+    plain
+        .rebuild_from_generator(&g2, 12, 6, &mut scratch)
+        .unwrap();
+    assert!(!plain.has_edge_check_index());
+
+    // Indexed remains indexed with refreshed entries; failed rebuild leaves state intact.
+    let mut indexed = TannerGraph::from_generator_with_scratch(&g1, 8, 4, &mut scratch)
+        .unwrap()
+        .with_edge_check_index();
+    assert!(indexed.has_edge_check_index());
+    let before = indexed.clone();
+    assert!(
+        indexed
+            .rebuild_from_generator(&g2, 2, 1, &mut scratch)
+            .is_err()
+    );
+    assert!(indexed.has_edge_check_index());
+    assert_eq!(indexed, before);
+    for e in 0..before.edge_count() {
+        assert_eq!(indexed.edge_check(EdgeId(e)), before.edge_check(EdgeId(e)));
+    }
+
+    indexed
+        .rebuild_from_generator(&g2, 12, 6, &mut scratch)
+        .unwrap();
+    assert!(indexed.has_edge_check_index());
+    assert_eq!(indexed, plain);
+    let mut ec = vec![u32::MAX; indexed.edge_count() as usize];
+    indexed.edge_checks_into(&mut ec);
+    for e in 0..indexed.edge_count() {
+        assert_eq!(indexed.edge_check(EdgeId(e)), plain.edge_check(EdgeId(e)));
+        assert_eq!(indexed.edge_check(EdgeId(e)), Some(ec[e as usize]));
+    }
+
+    // WeightedTannerGraph preserves both states across rebuild.
+    let wg1 = WeightedUniform::<Gf8, _>::new(8, Constant::new(2).unwrap(), 1, 2).unwrap();
+    let wg2 = WeightedUniform::<Gf8, _>::new(12, Constant::new(3).unwrap(), 3, 4).unwrap();
+    let mut wscratch = BuildScratch::<Weighted<Gf8>>::default();
+
+    let mut wplain =
+        WeightedTannerGraph::from_generator_with_scratch(&wg1, 8, 4, &mut wscratch).unwrap();
+    assert!(!wplain.has_edge_check_index());
+    wplain
+        .rebuild_from_generator(&wg2, 12, 5, &mut wscratch)
+        .unwrap();
+    assert!(!wplain.has_edge_check_index());
+
+    let mut windexed = WeightedTannerGraph::from_generator_with_scratch(&wg1, 8, 4, &mut wscratch)
+        .unwrap()
+        .with_edge_check_index();
+    assert!(windexed.has_edge_check_index());
+    let wbefore = windexed.clone();
+    assert!(
+        windexed
+            .rebuild_from_generator(&wg2, 2, 1, &mut wscratch)
+            .is_err()
+    );
+    assert!(windexed.has_edge_check_index());
+    assert_eq!(windexed, wbefore);
+
+    windexed
+        .rebuild_from_generator(&wg2, 12, 5, &mut wscratch)
+        .unwrap();
+    assert!(windexed.has_edge_check_index());
+    assert_eq!(windexed, wplain);
+    let mut w_ec = vec![u32::MAX; windexed.edge_count() as usize];
+    windexed.edge_checks_into(&mut w_ec);
+    for e in 0..windexed.edge_count() {
+        assert_eq!(
+            windexed.topology().edge_check(EdgeId(e)),
+            Some(w_ec[e as usize])
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "TannerGraph::edge_checks_into: expected 5 edge slots, got 4")]
+fn edge_checks_into_panics_on_short_slice() {
+    let g = TannerGraph::from_csr(4, &[0, 3, 5], &[0, 1, 3, 1, 2]).unwrap();
+    let mut out = [0u32; 4];
+    g.edge_checks_into(&mut out);
+}
+
+#[test]
+#[should_panic(expected = "TannerGraph::variable_checks_into: expected 5 edge slots, got 6")]
+fn variable_checks_into_panics_on_long_slice() {
+    let g = TannerGraph::from_csr(4, &[0, 3, 5], &[0, 1, 3, 1, 2]).unwrap();
+    let mut out = [0u32; 6];
+    g.variable_checks_into(&mut out);
+}
+
+#[test]
+#[should_panic(expected = "TannerGraph::edge_checks_into: expected 4 edge slots, got 3")]
+fn weighted_edge_checks_into_panics_on_wrong_slice() {
+    let w = |v: u8| Weighted::<Gf8>::new(Elem::<Gf8>::from_raw(v)).unwrap();
+    let wg = WeightedTannerGraph::<Gf8>::from_csr(
+        3,
+        &[0, 2, 4],
+        &[0, 2, 1, 2],
+        &[w(1), w(2), w(3), w(4)],
+    )
+    .unwrap();
+    let mut out = [0u32; 3];
+    wg.edge_checks_into(&mut out);
+}
+
+#[test]
+#[should_panic(expected = "TannerGraph::variable_checks_into: expected 4 edge slots, got 5")]
+fn weighted_variable_checks_into_panics_on_wrong_slice() {
+    let w = |v: u8| Weighted::<Gf8>::new(Elem::<Gf8>::from_raw(v)).unwrap();
+    let wg = WeightedTannerGraph::<Gf8>::from_csr(
+        3,
+        &[0, 2, 4],
+        &[0, 2, 1, 2],
+        &[w(1), w(2), w(3), w(4)],
+    )
+    .unwrap();
+    let mut out = [0u32; 5];
+    wg.variable_checks_into(&mut out);
+}

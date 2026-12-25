@@ -222,6 +222,7 @@ where
         check_var: check_var.into_boxed_slice(),
         var_ptr: var_ptr.into_boxed_slice(),
         var_edge: var_edge.into_boxed_slice(),
+        edge_check: None,
         variables: variable_count,
         checks: check_count,
         max_check_degree,
@@ -331,6 +332,7 @@ impl TannerGraph {
             check_var: check_var.into_boxed_slice(),
             var_ptr: var_ptr.into_boxed_slice(),
             var_edge: var_edge.into_boxed_slice(),
+            edge_check: None,
             variables,
             checks: check_count,
             max_check_degree,
@@ -404,7 +406,12 @@ impl TannerGraph {
     where
         G: NeighborGen<Weight = Unit>,
     {
-        *self = Self::from_generator_with_scratch(generator, variables, checks, scratch)?;
+        let had_index = self.has_edge_check_index();
+        let mut next = Self::from_generator_with_scratch(generator, variables, checks, scratch)?;
+        if had_index {
+            next.precompute_edge_checks();
+        }
+        *self = next;
         Ok(())
     }
 }
@@ -527,6 +534,7 @@ impl<F: Field> WeightedTannerGraph<F> {
                 check_var: check_var.into_boxed_slice(),
                 var_ptr: var_ptr.into_boxed_slice(),
                 var_edge: var_edge.into_boxed_slice(),
+                edge_check: None,
                 variables,
                 checks: check_count,
                 max_check_degree,
@@ -593,7 +601,12 @@ impl<F: Field> WeightedTannerGraph<F> {
     where
         G: NeighborGen<Weight = Weighted<F>>,
     {
-        *self = Self::from_generator_with_scratch(generator, variables, checks, scratch)?;
+        let had_index = self.has_edge_check_index();
+        let mut next = Self::from_generator_with_scratch(generator, variables, checks, scratch)?;
+        if had_index {
+            next.precompute_edge_checks();
+        }
+        *self = next;
         Ok(())
     }
 }

@@ -142,5 +142,59 @@ fn topology_syndrome(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, neighbors, ingest, cascade, topology_syndrome);
+fn edge_check_traversal(c: &mut Criterion) {
+    let mut group = c.benchmark_group("topology");
+    for (vars, checks) in [(648u32, 324u32), (4096u32, 2048u32)] {
+        let generator = Uniform::new(u64::from(vars), Constant::new(6).unwrap(), DOMAIN).unwrap();
+        let default_graph =
+            TannerGraph::from_generator(&generator, u64::from(vars), u64::from(checks)).unwrap();
+        let precomputed_graph = default_graph.clone().with_edge_check_index();
+        group.throughput(criterion::Throughput::Elements(u64::from(
+            default_graph.edge_count(),
+        )));
+
+        group.bench_function(
+            format!("edge_check_traversal/default/{vars}x{checks}"),
+            |b| {
+                b.iter(|| {
+                    let mut acc = 0u64;
+                    for v in 0..vars {
+                        for &edge in default_graph.variable_edges(v).unwrap() {
+                            acc = acc
+                                .wrapping_add(u64::from(default_graph.edge_check(edge).unwrap()));
+                        }
+                    }
+                    black_box(acc)
+                });
+            },
+        );
+
+        group.bench_function(
+            format!("edge_check_traversal/precomputed/{vars}x{checks}"),
+            |b| {
+                b.iter(|| {
+                    let mut acc = 0u64;
+                    for v in 0..vars {
+                        for &edge in precomputed_graph.variable_edges(v).unwrap() {
+                            acc = acc.wrapping_add(u64::from(
+                                precomputed_graph.edge_check(edge).unwrap(),
+                            ));
+                        }
+                    }
+                    black_box(acc)
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    neighbors,
+    ingest,
+    cascade,
+    topology_syndrome,
+    edge_check_traversal
+);
 criterion_main!(benches);

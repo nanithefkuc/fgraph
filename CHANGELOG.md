@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Optional precomputed `O(1)` edge-to-check lookup index on `TannerGraph` and
+  forwarding methods on `WeightedTannerGraph<F>`: `with_edge_check_index`,
+  `precompute_edge_checks`, `has_edge_check_index`, `edge_checks_into`, and
+  `variable_checks_into`. `TannerGraph::edge_check` uses the index when present
+  and falls back to binary search otherwise; `rebuild_from_generator` preserves
+  whether the index is enabled, and `PartialEq`/`Eq` ignore the derived index
+  cache.
+- Added `topology/edge_check_traversal/{default,precomputed}` benchmarks at
+  `648x324` and `4096x2048` in `benches/graph.rs`.
+  [#11](https://github.com/nanithefkuc/fgraph/issues/11).
+
 ## [0.1.1] - 2026-12-21
 
 ### Changed
